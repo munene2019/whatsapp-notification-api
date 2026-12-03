@@ -16,6 +16,16 @@ func RegisterRoutes(
 
 	mux := http.NewServeMux()
 
+	// Temporary Meta Embedded Signup test page.
+	mux.HandleFunc("/test/embedded-signup", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			utils.ErrorResponse(w, http.StatusMethodNotAllowed, "Method not allowed")
+			return
+		}
+
+		http.ServeFile(w, r, "test/embedded-signup.html")
+	})
+
 	// Immediate messaging endpoints.
 	mux.HandleFunc("/api/whatsapp/send", handler.Send)
 	mux.HandleFunc("/api/whatsapp/bulk", handler.Bulk)
