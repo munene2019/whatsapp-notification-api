@@ -13,16 +13,23 @@ import (
 
 	"whatsapp-notification-api/config"
 	"whatsapp-notification-api/models"
+	"whatsapp-notification-api/repositories"
+	"whatsapp-notification-api/utils"
 )
 
 type WhatsAppService struct {
-	config     *config.Config
-	httpClient *http.Client
+	config      *config.Config
+	accountRepo *repositories.WhatsAppAccountRepository
+	httpClient  *http.Client
 }
 
-func NewWhatsAppService(cfg *config.Config) *WhatsAppService {
+func NewWhatsAppService(
+	cfg *config.Config,
+	accountRepo *repositories.WhatsAppAccountRepository,
+) *WhatsAppService {
 	return &WhatsAppService{
-		config: cfg,
+		config:      cfg,
+		accountRepo: accountRepo,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
@@ -44,7 +51,12 @@ func (s *WhatsAppService) SendMessage(
 		)
 	}
 
-	// Read template details from nested request structure.
+	// Validate account ID.
+	if request.WhatsAppAccountID <= 0 {
+		return nil, fmt.Errorf("a valid WhatsApp account ID is required")
+	}
+
+	// Validate template details.
 	templateName := strings.TrimSpace(request.Template.Name)
 	if templateName == "" {
 		return nil, fmt.Errorf("template name is required")
@@ -55,13 +67,68 @@ func (s *WhatsAppService) SendMessage(
 		return nil, fmt.Errorf("template language code is required")
 	}
 
-	// Validate configuration.
-	if strings.TrimSpace(s.config.WhatsAppToken) == "" {
-		return nil, fmt.Errorf("WhatsApp access token is missing")
+	// Ensure the account repository is configured.
+	if s.accountRepo == nil {
+		return nil, fmt.Errorf("WhatsApp account repository is not configured")
 	}
 
-	if strings.TrimSpace(s.config.PhoneNumberID) == "" {
-		return nil, fmt.Errorf("WhatsApp phone number ID is missing")
+	// Retrieve the merchant's WhatsApp account.
+	account, err := s.accountRepo.GetWhatsAppAccountByID(
+		ctx,
+		request.WhatsAppAccountID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to retrieve WhatsApp account: %w", err)
+	}
+
+	if account == nil {
+		return nil, fmt.Errorf("WhatsApp account not found")
+	}
+
+	// Check account connection status.
+	if !strings.EqualFold(
+		strings.TrimSpace(account.ConnectionStatus),
+		"connected",
+	) {
+		return nil, fmt.Errorf(
+			"WhatsApp account %d is not connected",
+			request.WhatsAppAccountID,
+		)
+	}
+
+	// Check whether the access token has expired.
+	if account.TokenExpiresAt != nil &&
+		!time.Now().Before(*account.TokenExpiresAt) {
+		return nil, fmt.Errorf(
+			"WhatsApp access token for account %d has expired; reconnect the account",
+			request.WhatsAppAccountID,
+		)
+	}
+
+	// Validate the stored encrypted access token.
+	if strings.TrimSpace(account.AccessTokenEncrypted) == "" {
+		return nil, fmt.Errorf("WhatsApp access token is missing for this account")
+	}
+
+	// Decrypt the merchant's access token.
+	accessToken, err := utils.DecryptToken(account.AccessTokenEncrypted)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt WhatsApp access token: %w", err)
+	}
+
+	if strings.TrimSpace(accessToken) == "" {
+		return nil, fmt.Errorf("decrypted WhatsApp access token is empty")
+	}
+
+	// Get the merchant's phone number ID.
+	phoneNumberID := strings.TrimSpace(account.PhoneNumberID)
+	if phoneNumberID == "" {
+		return nil, fmt.Errorf("WhatsApp phone number ID is missing for this account")
+	}
+
+	// Validate configuration.
+	if s.config == nil {
+		return nil, fmt.Errorf("WhatsApp service configuration is missing")
 	}
 
 	apiVersion := strings.TrimSpace(s.config.WhatsAppAPIVersion)
@@ -69,11 +136,11 @@ func (s *WhatsAppService) SendMessage(
 		apiVersion = "v25.0"
 	}
 
-	// Meta WhatsApp Cloud API endpoint.
+	// Build the endpoint using this merchant's phone number ID.
 	endpoint := fmt.Sprintf(
 		"https://graph.facebook.com/%s/%s/messages",
 		apiVersion,
-		s.config.PhoneNumberID,
+		phoneNumberID,
 	)
 
 	// Construct Meta WhatsApp payload.
@@ -107,7 +174,8 @@ func (s *WhatsAppService) SendMessage(
 		return nil, fmt.Errorf("failed to create WhatsApp request: %w", err)
 	}
 
-	req.Header.Set("Authorization", "Bearer "+s.config.WhatsAppToken)
+	// Use this merchant's decrypted access token.
+	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 
 	// Send request to Meta.

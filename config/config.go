@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
 	"os"
 	"time"
 
@@ -18,10 +17,17 @@ type Config struct {
 	PhoneNumberID      string
 	WhatsAppAPIVersion string
 
+	// Meta Embedded Signup configuration
+	MetaAppID                  string
+	MetaAppSecret              string
+	MetaEmbeddedSignupConfigID string
+	MetaGraphAPIVersion        string
+
 	// Webhook configuration
 	WebhookVerifyToken string
 	WhatsAppAppSecret  string
 
+	// Database configuration
 	DBHost     string
 	DBPort     string
 	DBUser     string
@@ -38,6 +44,11 @@ func LoadConfig() *Config {
 		PhoneNumberID:      os.Getenv("WHATSAPP_PHONE_NUMBER_ID"),
 		WhatsAppAPIVersion: getEnv("WHATSAPP_API_VERSION", "v25.0"),
 
+		MetaAppID:                  os.Getenv("META_APP_ID"),
+		MetaAppSecret:              os.Getenv("META_APP_SECRET"),
+		MetaEmbeddedSignupConfigID: os.Getenv("META_EMBEDDED_SIGNUP_CONFIG_ID"),
+		MetaGraphAPIVersion:        getEnv("META_GRAPH_API_VERSION", "v27.0"),
+
 		WebhookVerifyToken: os.Getenv("WHATSAPP_WEBHOOK_VERIFY_TOKEN"),
 		WhatsAppAppSecret:  os.Getenv("WHATSAPP_APP_SECRET"),
 
@@ -46,14 +57,6 @@ func LoadConfig() *Config {
 		DBUser:     getEnv("DB_USER", "root"),
 		DBPassword: os.Getenv("DB_PASSWORD"),
 		DBName:     getEnv("DB_NAME", "whatsapp_notifications"),
-	}
-
-	if cfg.WhatsAppToken == "" {
-		log.Fatal("WHATSAPP_ACCESS_TOKEN is missing")
-	}
-
-	if cfg.PhoneNumberID == "" {
-		log.Fatal("WHATSAPP_PHONE_NUMBER_ID is missing")
 	}
 
 	return cfg
@@ -78,7 +81,10 @@ func ConnectMySQL(cfg *Config) (*sql.DB, error) {
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
 	defer cancel()
 
 	if err := db.PingContext(ctx); err != nil {

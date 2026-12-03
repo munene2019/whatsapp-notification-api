@@ -37,11 +37,23 @@ func main() {
 	)
 	defer stop()
 
-	// Initialize WhatsApp service.
-	whatsappService := services.NewWhatsAppService(cfg)
-
-	// Initialize scheduled message repository.
+	// Initialize repositories.
 	scheduledRepository := repositories.NewScheduledRepository(db)
+	merchantRepository := repositories.NewMerchantRepository(db)
+	whatsAppAccountRepository := repositories.NewWhatsAppAccountRepository(db)
+
+	// Initialize WhatsApp service with the account repository.
+	whatsappService := services.NewWhatsAppService(
+		cfg,
+		whatsAppAccountRepository,
+	)
+
+	// Initialize Meta Embedded Signup service.
+	metaSignupService := services.NewMetaSignupService(
+		cfg,
+		merchantRepository,
+		whatsAppAccountRepository,
+	)
 
 	// Initialize scheduler service.
 	schedulerService := services.NewSchedulerService(
@@ -52,15 +64,30 @@ func main() {
 	// Start scheduler in the background.
 	go schedulerService.Start(ctx)
 
-	// Initialize WhatsApp handler with configuration.
+	// Initialize WhatsApp handler.
 	whatsappHandler := handlers.NewWhatsAppHandler(
 		whatsappService,
 		scheduledRepository,
 		cfg,
 	)
 
+	// Initialize merchant handler.
+	merchantHandler := handlers.NewMerchantHandler(
+		merchantRepository,
+		whatsAppAccountRepository,
+	)
+
+	// Initialize Embedded Signup handler.
+	embeddedSignupHandler := handlers.NewEmbeddedSignupHandler(
+		metaSignupService,
+	)
+
 	// Register API routes.
-	router := routes.RegisterRoutes(whatsappHandler)
+	router := routes.RegisterRoutes(
+		whatsappHandler,
+		merchantHandler,
+		embeddedSignupHandler,
+	)
 
 	// Configure HTTP server.
 	server := &http.Server{

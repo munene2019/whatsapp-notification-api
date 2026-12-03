@@ -58,6 +58,14 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if request.WhatsAppAccountID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false,
+			"error":   "A valid whatsapp_account_id is required",
+		})
+		return
+	}
+
 	request.To = strings.TrimSpace(request.To)
 
 	payload, err := json.Marshal(request)
@@ -71,6 +79,7 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 
 	historyID, err := h.Repository.CreateImmediateHistory(
 		r.Context(),
+		request.WhatsAppAccountID,
 		request.To,
 		request.Template.Name,
 		request.Template.Language.Code,
@@ -152,6 +161,14 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if request.WhatsAppAccountID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false,
+			"error":   "A valid whatsapp_account_id is required",
+		})
+		return
+	}
+
 	if len(request.Recipients) == 0 || len(request.Recipients) > 500 {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"success": false,
@@ -186,9 +203,10 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		recipient = strings.TrimSpace(recipient)
 
 		sendRequest := models.SendRequest{
-			MessagingProduct: "whatsapp",
-			To:               recipient,
-			Type:             "template",
+			WhatsAppAccountID: request.WhatsAppAccountID,
+			MessagingProduct:  "whatsapp",
+			To:                recipient,
+			Type:              "template",
 			Template: models.Template{
 				Name: strings.TrimSpace(request.TemplateName),
 				Language: models.Language{
@@ -211,6 +229,7 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 
 		historyID, err := h.Repository.CreateImmediateHistory(
 			r.Context(),
+			request.WhatsAppAccountID,
 			recipient,
 			request.TemplateName,
 			request.Language,
@@ -344,6 +363,14 @@ func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if request.WhatsAppAccountID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false,
+			"error":   "A valid whatsapp_account_id is required",
+		})
+		return
+	}
+
 	if err := validateSchedule(
 		request.To,
 		request.Template,
@@ -376,12 +403,15 @@ func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	accountID := request.WhatsAppAccountID
+
 	message := models.ScheduledMessage{
-		Recipient:    sendRequest.To,
-		TemplateName: request.Template.Name,
-		LanguageCode: request.Template.Language.Code,
-		Payload:      payload,
-		ScheduledAt:  request.ScheduledAt.UTC(),
+		WhatsAppAccountID: &accountID,
+		Recipient:         sendRequest.To,
+		TemplateName:      request.Template.Name,
+		LanguageCode:      request.Template.Language.Code,
+		Payload:           payload,
+		ScheduledAt:       request.ScheduledAt.UTC(),
 	}
 
 	saved, err := h.Repository.Create(r.Context(), message)
@@ -416,6 +446,14 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"success": false,
 			"error":   "Invalid JSON request: " + err.Error(),
+		})
+		return
+	}
+
+	if request.WhatsAppAccountID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false,
+			"error":   "A valid whatsapp_account_id is required",
 		})
 		return
 	}
@@ -489,13 +527,15 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	messages := make([]models.ScheduledMessage, 0, len(request.Recipients))
+	accountID := request.WhatsAppAccountID
 
 	for _, recipient := range request.Recipients {
 		sendRequest := models.SendRequest{
-			MessagingProduct: "whatsapp",
-			To:               recipient,
-			Type:             "template",
-			Template:         request.Template,
+			WhatsAppAccountID: request.WhatsAppAccountID,
+			MessagingProduct:  "whatsapp",
+			To:                recipient,
+			Type:              "template",
+			Template:          request.Template,
 		}
 
 		payload, err := json.Marshal(sendRequest)
@@ -508,11 +548,12 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 		}
 
 		messages = append(messages, models.ScheduledMessage{
-			Recipient:    recipient,
-			TemplateName: request.Template.Name,
-			LanguageCode: request.Template.Language.Code,
-			Payload:      payload,
-			ScheduledAt:  request.ScheduledAt.UTC(),
+			WhatsAppAccountID: &accountID,
+			Recipient:         recipient,
+			TemplateName:      request.Template.Name,
+			LanguageCode:      request.Template.Language.Code,
+			Payload:           payload,
+			ScheduledAt:       request.ScheduledAt.UTC(),
 		})
 	}
 

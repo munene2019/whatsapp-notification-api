@@ -85,6 +85,19 @@ func (s *SchedulerService) processMessage(
 	// Ensure the database recipient is used.
 	request.To = message.Recipient
 
+	// Ensure the scheduled message has a WhatsApp account ID.
+	if message.WhatsAppAccountID == nil || *message.WhatsAppAccountID <= 0 {
+		s.markFailed(
+			ctx,
+			message.ID,
+			"Scheduled message has no valid WhatsApp account ID",
+		)
+		return
+	}
+
+	// Use the WhatsApp account associated with this scheduled message.
+	request.WhatsAppAccountID = *message.WhatsAppAccountID
+
 	// Send the message and retain Meta's response.
 	response, err := s.whatsappService.SendMessage(ctx, request)
 	if err != nil {

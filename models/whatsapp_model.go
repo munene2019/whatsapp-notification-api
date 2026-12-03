@@ -6,17 +6,19 @@ import (
 )
 
 type SendRequest struct {
-	MessagingProduct string   `json:"messaging_product"`
-	To               string   `json:"to"`
-	Type             string   `json:"type"`
-	Template         Template `json:"template"`
+	WhatsAppAccountID int64    `json:"whatsapp_account_id"`
+	MessagingProduct  string   `json:"messaging_product"`
+	To                string   `json:"to"`
+	Type              string   `json:"type"`
+	Template          Template `json:"template"`
 }
 
 type BulkRequest struct {
-	Recipients   []string `json:"recipients"`
-	TemplateName string   `json:"template_name"`
-	Language     string   `json:"language"`
-	Parameters   []string `json:"parameters,omitempty"`
+	WhatsAppAccountID int64    `json:"whatsapp_account_id"`
+	Recipients        []string `json:"recipients"`
+	TemplateName      string   `json:"template_name"`
+	Language          string   `json:"language"`
+	Parameters        []string `json:"parameters,omitempty"`
 }
 
 // Single scheduled message request.
@@ -27,9 +29,10 @@ type ScheduleRequest struct {
 
 // Bulk scheduled message request.
 type BulkScheduleRequest struct {
-	Recipients  []string  `json:"recipients"`
-	Template    Template  `json:"template"`
-	ScheduledAt time.Time `json:"scheduled_at"`
+	WhatsAppAccountID int64     `json:"whatsapp_account_id"`
+	Recipients        []string  `json:"recipients"`
+	Template          Template  `json:"template"`
+	ScheduledAt       time.Time `json:"scheduled_at"`
 }
 
 type WhatsAppPayload struct {
@@ -89,6 +92,7 @@ type BulkResponse struct {
 // Database representation of a scheduled message.
 type ScheduledMessage struct {
 	ID                int64           `json:"id"`
+	WhatsAppAccountID *int64          `json:"whatsapp_account_id,omitempty"`
 	Recipient         string          `json:"recipient"`
 	TemplateName      string          `json:"template_name"`
 	LanguageCode      string          `json:"language"`
@@ -113,6 +117,7 @@ type ScheduleResponse struct {
 // Database representation of a message in message_history.
 type MessageHistory struct {
 	ID                 int64           `json:"id"`
+	WhatsAppAccountID  *int64          `json:"whatsapp_account_id,omitempty"`
 	Recipient          string          `json:"recipient"`
 	TemplateName       *string         `json:"template_name,omitempty"`
 	LanguageCode       *string         `json:"language_code,omitempty"`

@@ -128,3 +128,16 @@ COMMIT;
 /*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
 /*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
+
+
+
+
+-- Add WhatsApp account association to scheduled messages.
+ALTER TABLE scheduled_messages
+    ADD COLUMN whatsapp_account_id BIGINT(20) DEFAULT NULL AFTER id,
+ADD INDEX idx_scheduled_whatsapp_account (whatsapp_account_id);
+
+-- Add WhatsApp account association to message history.
+ALTER TABLE message_history
+    ADD COLUMN whatsapp_account_id BIGINT(20) DEFAULT NULL AFTER id,
+ADD INDEX idx_history_whatsapp_account (whatsapp_account_id);

@@ -13,6 +13,7 @@ import (
 // Create an immediate message history record before sending.
 func (r *ScheduledRepository) CreateImmediateHistory(
 	ctx context.Context,
+	whatsappAccountID int64,
 	recipient string,
 	templateName string,
 	languageCode string,
@@ -27,6 +28,7 @@ func (r *ScheduledRepository) CreateImmediateHistory(
 		ctx,
 		`INSERT INTO message_history
 		(
+			whatsapp_account_id,
 			recipient,
 			template_name,
 			language_code,
@@ -35,7 +37,8 @@ func (r *ScheduledRepository) CreateImmediateHistory(
 			payload,
 			status
 		)
-		VALUES (?, ?, ?, 'template', 'immediate', ?, 'pending')`,
+		VALUES (?, ?, ?, ?, 'template', 'immediate', ?, 'pending')`,
+		whatsappAccountID,
 		recipient,
 		templateName,
 		languageCode,
@@ -196,6 +199,7 @@ func (r *ScheduledRepository) GetMessageHistory(
 		ctx,
 		`SELECT
 			id,
+			whatsapp_account_id,
 			recipient,
 			template_name,
 			language_code,
@@ -226,6 +230,7 @@ func (r *ScheduledRepository) GetMessageHistory(
 
 	for rows.Next() {
 		var message models.MessageHistory
+		var accountID sql.NullInt64
 		var templateName sql.NullString
 		var languageCode sql.NullString
 		var payload []byte
@@ -240,6 +245,7 @@ func (r *ScheduledRepository) GetMessageHistory(
 
 		err := rows.Scan(
 			&message.ID,
+			&accountID,
 			&message.Recipient,
 			&templateName,
 			&languageCode,
@@ -263,6 +269,9 @@ func (r *ScheduledRepository) GetMessageHistory(
 			return nil, fmt.Errorf("failed to scan message history: %w", err)
 		}
 
+		if accountID.Valid {
+			message.WhatsAppAccountID = &accountID.Int64
+		}
 		if templateName.Valid {
 			message.TemplateName = &templateName.String
 		}

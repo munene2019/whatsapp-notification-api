@@ -29,6 +29,7 @@ func insertScheduledHistory(
 		ctx,
 		`INSERT INTO message_history
 		(
+			whatsapp_account_id,
 			recipient,
 			template_name,
 			language_code,
@@ -39,7 +40,8 @@ func insertScheduledHistory(
 			scheduled_at,
 			status
 		)
-		VALUES (?, ?, ?, 'template', 'scheduled', ?, ?, ?, 'pending')`,
+		VALUES (?, ?, ?, ?, 'template', 'scheduled', ?, ?, ?, 'pending')`,
+		message.WhatsAppAccountID,
 		message.Recipient,
 		message.TemplateName,
 		message.LanguageCode,
@@ -74,8 +76,17 @@ func (r *ScheduledRepository) Create(
 	result, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO scheduled_messages
-		(recipient, template_name, language_code, payload, scheduled_at, status)
-		VALUES (?, ?, ?, ?, ?, 'pending')`,
+		(
+			whatsapp_account_id,
+			recipient,
+			template_name,
+			language_code,
+			payload,
+			scheduled_at,
+			status
+		)
+		VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
+		message.WhatsAppAccountID,
 		message.Recipient,
 		message.TemplateName,
 		message.LanguageCode,
@@ -129,8 +140,17 @@ func (r *ScheduledRepository) CreateBulk(
 		result, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO scheduled_messages
-			(recipient, template_name, language_code, payload, scheduled_at, status)
-			VALUES (?, ?, ?, ?, ?, 'pending')`,
+			(
+				whatsapp_account_id,
+				recipient,
+				template_name,
+				language_code,
+				payload,
+				scheduled_at,
+				status
+			)
+			VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
+			messages[i].WhatsAppAccountID,
 			messages[i].Recipient,
 			messages[i].TemplateName,
 			messages[i].LanguageCode,
@@ -176,9 +196,20 @@ func (r *ScheduledRepository) GetAll(
 
 	rows, err := r.DB.QueryContext(
 		ctx,
-		`SELECT id, recipient, template_name, language_code,
-		payload, scheduled_at, status, attempts,
-		error_message, provider_message_id, created_at, updated_at
+		`SELECT
+			id,
+			whatsapp_account_id,
+			recipient,
+			template_name,
+			language_code,
+			payload,
+			scheduled_at,
+			status,
+			attempts,
+			error_message,
+			provider_message_id,
+			created_at,
+			updated_at
 		FROM scheduled_messages
 		ORDER BY scheduled_at ASC`,
 	)
@@ -212,9 +243,20 @@ func (r *ScheduledRepository) GetByID(
 
 	row := r.DB.QueryRowContext(
 		ctx,
-		`SELECT id, recipient, template_name, language_code,
-		payload, scheduled_at, status, attempts,
-		error_message, provider_message_id, created_at, updated_at
+		`SELECT
+			id,
+			whatsapp_account_id,
+			recipient,
+			template_name,
+			language_code,
+			payload,
+			scheduled_at,
+			status,
+			attempts,
+			error_message,
+			provider_message_id,
+			created_at,
+			updated_at
 		FROM scheduled_messages
 		WHERE id = ?`,
 		id,
@@ -246,9 +288,20 @@ func (r *ScheduledRepository) ClaimDue(
 
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT id, recipient, template_name, language_code,
-		payload, scheduled_at, status, attempts,
-		error_message, provider_message_id, created_at, updated_at
+		`SELECT
+			id,
+			whatsapp_account_id,
+			recipient,
+			template_name,
+			language_code,
+			payload,
+			scheduled_at,
+			status,
+			attempts,
+			error_message,
+			provider_message_id,
+			created_at,
+			updated_at
 		FROM scheduled_messages
 		WHERE status = 'pending'
 		AND scheduled_at <= UTC_TIMESTAMP(6)
@@ -467,11 +520,13 @@ func scanScheduledMessage(scanner interface {
 
 	var message models.ScheduledMessage
 	var payload []byte
+	var accountID sql.NullInt64
 	var errorMessage sql.NullString
 	var providerMessageID sql.NullString
 
 	err := scanner.Scan(
 		&message.ID,
+		&accountID,
 		&message.Recipient,
 		&message.TemplateName,
 		&message.LanguageCode,
@@ -489,6 +544,10 @@ func scanScheduledMessage(scanner interface {
 	}
 
 	message.Payload = json.RawMessage(payload)
+
+	if accountID.Valid {
+		message.WhatsAppAccountID = &accountID.Int64
+	}
 
 	if errorMessage.Valid {
 		message.ErrorMessage = &errorMessage.String
