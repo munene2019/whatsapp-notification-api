@@ -236,6 +236,8 @@ func (s *WhatsAppService) sendMessageWithAccount(
 			Language: models.Language{
 				Code: language,
 			},
+			// Forward dynamic template parameters to Meta.
+			Components: request.Template.Components,
 		},
 	}
 

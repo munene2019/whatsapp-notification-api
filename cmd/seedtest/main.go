@@ -1,3 +1,5 @@
+//go:build devseed
+
 package main
 
 import (

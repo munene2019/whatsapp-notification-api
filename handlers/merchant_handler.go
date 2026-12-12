@@ -72,7 +72,6 @@ func (h *MerchantHandler) CreateMerchant(
 		return
 	}
 
-	// Generate the merchant's API key.
 	apiKey, err := h.MerchantRepository.GenerateAPIKey(r.Context(), id)
 	if err != nil {
 		utils.ErrorResponse(w, http.StatusInternalServerError,
@@ -194,5 +193,62 @@ func (h *MerchantHandler) GetWhatsAppAccounts(
 		"success":     true,
 		"merchant_id": authenticatedID,
 		"accounts":    accounts,
+	})
+}
+
+// GET /api/merchants/{id}/whatsapp-accounts/{account_id}
+func (h *MerchantHandler) GetWhatsAppAccount(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	if r.Method != http.MethodGet {
+		utils.ErrorResponse(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+
+	path := strings.TrimPrefix(r.URL.Path, "/api/merchants/")
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+
+	if len(parts) != 3 || parts[1] != "whatsapp-accounts" {
+		utils.ErrorResponse(w, http.StatusNotFound, "Endpoint not found")
+		return
+	}
+
+	requestedMerchantID, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || requestedMerchantID <= 0 {
+		utils.ErrorResponse(w, http.StatusBadRequest, "Invalid merchant ID")
+		return
+	}
+
+	accountID, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || accountID <= 0 {
+		utils.ErrorResponse(w, http.StatusBadRequest, "Invalid WhatsApp account ID")
+		return
+	}
+
+	authenticatedID, ok := middleware.GetAuthenticatedMerchantID(r)
+	if !ok {
+		utils.ErrorResponse(w, http.StatusUnauthorized, "Authentication required")
+		return
+	}
+
+	if requestedMerchantID != authenticatedID {
+		utils.ErrorResponse(w, http.StatusForbidden, "Access denied")
+		return
+	}
+
+	account, err := h.WhatsAppAccountRepository.GetWhatsAppAccountByMerchantID(
+		r.Context(),
+		accountID,
+		authenticatedID,
+	)
+	if err != nil {
+		utils.ErrorResponse(w, http.StatusNotFound, "WhatsApp account not found")
+		return
+	}
+
+	utils.JSONResponse(w, http.StatusOK, map[string]interface{}{
+		"success": true,
+		"account": account,
 	})
 }

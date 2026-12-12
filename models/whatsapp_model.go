@@ -21,13 +21,11 @@ type BulkRequest struct {
 	Parameters        []string `json:"parameters,omitempty"`
 }
 
-// Single scheduled message request.
 type ScheduleRequest struct {
 	SendRequest
 	ScheduledAt time.Time `json:"scheduled_at"`
 }
 
-// Bulk scheduled message request.
 type BulkScheduleRequest struct {
 	WhatsAppAccountID int64     `json:"whatsapp_account_id"`
 	Recipients        []string  `json:"recipients"`
@@ -54,13 +52,27 @@ type Language struct {
 }
 
 type Component struct {
-	Type       string      `json:"type"`
-	Parameters []Parameter `json:"parameters"`
+	Type       string         `json:"type"`
+	SubType    string         `json:"sub_type,omitempty"`
+	Index      string         `json:"index,omitempty"`
+	Parameters []Parameter    `json:"parameters,omitempty"`
+	Cards      []CarouselCard `json:"cards,omitempty"`
+}
+
+type CarouselCard struct {
+	CardIndex  int         `json:"card_index"`
+	Components []Component `json:"components"`
 }
 
 type Parameter struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type  string       `json:"type"`
+	Text  string       `json:"text,omitempty"`
+	Image *MediaObject `json:"image,omitempty"`
+}
+
+type MediaObject struct {
+	Link string `json:"link,omitempty"`
+	ID   string `json:"id,omitempty"`
 }
 
 type WhatsAppResponse struct {
@@ -89,7 +101,6 @@ type BulkResponse struct {
 	Results []SendResult `json:"results"`
 }
 
-// Database representation of a scheduled message.
 type ScheduledMessage struct {
 	ID                int64           `json:"id"`
 	WhatsAppAccountID *int64          `json:"whatsapp_account_id,omitempty"`
@@ -106,7 +117,6 @@ type ScheduledMessage struct {
 	UpdatedAt         time.Time       `json:"updated_at"`
 }
 
-// Response after scheduling messages.
 type ScheduleResponse struct {
 	Success bool               `json:"success"`
 	Message string             `json:"message"`
@@ -114,7 +124,6 @@ type ScheduleResponse struct {
 	Results []ScheduledMessage `json:"results,omitempty"`
 }
 
-// Database representation of a message in message_history.
 type MessageHistory struct {
 	ID                 int64           `json:"id"`
 	WhatsAppAccountID  *int64          `json:"whatsapp_account_id,omitempty"`
@@ -137,7 +146,6 @@ type MessageHistory struct {
 	UpdatedAt          time.Time       `json:"updated_at"`
 }
 
-// Meta WhatsApp webhook notification payload.
 type WhatsAppWebhookPayload struct {
 	Object string `json:"object"`
 	Entry  []struct {
@@ -158,7 +166,6 @@ type WhatsAppWebhookPayload struct {
 	} `json:"entry"`
 }
 
-// Individual delivery status notification from Meta.
 type WhatsAppWebhookStatus struct {
 	ID          string `json:"id"`
 	Status      string `json:"status"`
@@ -172,7 +179,6 @@ type WhatsAppWebhookStatus struct {
 	} `json:"errors,omitempty"`
 }
 
-// Response returned by the webhook verification endpoint.
 type WebhookVerificationResponse struct {
 	Mode        string `json:"hub.mode"`
 	VerifyToken string `json:"hub.verify_token"`

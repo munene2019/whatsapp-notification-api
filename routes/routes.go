@@ -66,7 +66,13 @@ func RegisterRoutes(
 			return
 		}
 
-		// Get a merchant's WhatsApp accounts.
+		// Get a specific WhatsApp account.
+		if strings.Contains(r.URL.Path, "/whatsapp-accounts/") {
+			merchantHandler.GetWhatsAppAccount(w, r)
+			return
+		}
+
+		// Get all WhatsApp accounts belonging to a merchant.
 		if strings.HasSuffix(r.URL.Path, "/whatsapp-accounts") {
 			merchantHandler.GetWhatsAppAccounts(w, r)
 			return

@@ -31,9 +31,10 @@ type CreateMetaTemplateRequest struct {
 }
 
 type metaTemplateResponse struct {
-	ID       string `json:"id"`
-	Status   string `json:"status"`
-	Category string `json:"category"`
+	ID             string `json:"id"`
+	Status         string `json:"status"`
+	Category       string `json:"category"`
+	RejectedReason string `json:"rejected_reason"`
 }
 
 type metaTemplateListResponse struct {
@@ -147,6 +148,7 @@ func (s *MetaTemplateService) metaRequest(
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var apiError metaAPIErrorResponse
+
 		if json.Unmarshal(responseBody, &apiError) == nil &&
 			apiError.Error.Message != "" {
 			return nil, fmt.Errorf("Meta API error: %s", apiError.Error.Message)
@@ -176,16 +178,25 @@ func (s *MetaTemplateService) CreateTemplate(
 		return nil, fmt.Errorf("components must contain valid JSON")
 	}
 
+	var components []json.RawMessage
+	if err := json.Unmarshal(input.Components, &components); err != nil {
+		return nil, fmt.Errorf("components must be a JSON array")
+	}
+
+	if len(components) == 0 {
+		return nil, fmt.Errorf("at least one template component is required")
+	}
+
 	account, accessToken, err := s.getAccountAndToken(ctx, merchantID, accountID)
 	if err != nil {
 		return nil, err
 	}
 
 	payload := map[string]interface{}{
-		"name":       input.Name,
-		"language":   input.Language,
-		"category":   strings.ToUpper(input.Category),
-		"components": input.Components,
+		"name":       strings.TrimSpace(input.Name),
+		"language":   strings.TrimSpace(input.Language),
+		"category":   strings.ToUpper(strings.TrimSpace(input.Category)),
+		"components": components,
 	}
 
 	requestBody, err := json.Marshal(payload)
@@ -211,33 +222,52 @@ func (s *MetaTemplateService) CreateTemplate(
 		return nil, fmt.Errorf("could not parse Meta template response: %w", err)
 	}
 
+	if metaResponse.ID == "" {
+		return nil, fmt.Errorf("Meta did not return a template ID")
+	}
+
 	now := time.Now()
+
+	status := metaResponse.Status
+	if status == "" {
+		status = "PENDING"
+	}
 
 	template := &models.WhatsAppMessageTemplate{
 		WhatsAppAccountID: account.ID,
 		MetaTemplateID:    &metaResponse.ID,
-		Name:              input.Name,
-		Language:          input.Language,
-		Category:          strings.ToUpper(input.Category),
+		Name:              strings.TrimSpace(input.Name),
+		Language:          strings.TrimSpace(input.Language),
+		Category:          strings.ToUpper(strings.TrimSpace(input.Category)),
 		Components:        input.Components,
-		Status:            metaResponse.Status,
+		Status:            status,
 		SubmittedAt:       &now,
 		StatusUpdatedAt:   &now,
 	}
 
-	if template.Status == "" {
-		template.Status = "PENDING"
+	if metaResponse.RejectedReason != "" {
+		template.RejectionReason = &metaResponse.RejectedReason
 	}
 
-	// Create returns two values, so ignore the first and capture the error.
-	if _, err := s.TemplateRepo.Create(ctx, template); err != nil {
+	id, err := s.TemplateRepo.Create(ctx, template)
+	if err != nil {
 		return nil, fmt.Errorf(
 			"template was submitted to Meta but could not be saved locally: %w",
 			err,
 		)
 	}
 
-	return template, nil
+	template.ID = id
+
+	savedTemplate, err := s.TemplateRepo.GetByID(ctx, merchantID, id)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"template was saved but could not be retrieved: %w",
+			err,
+		)
+	}
+
+	return savedTemplate, nil
 }
 
 func (s *MetaTemplateService) SyncTemplates(
