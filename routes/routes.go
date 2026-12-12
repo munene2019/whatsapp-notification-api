@@ -38,6 +38,12 @@ func RegisterRoutes(
 	mux.Handle("/api/whatsapp/bulk", auth(http.HandlerFunc(handler.Bulk)))
 	mux.Handle("/api/whatsapp/history", auth(http.HandlerFunc(handler.GetMessageHistory)))
 
+	// Incoming WhatsApp messages - API key required.
+	mux.Handle(
+		"/api/whatsapp/incoming",
+		auth(http.HandlerFunc(handler.GetIncomingMessages)),
+	)
+
 	// Meta webhook - must remain public.
 	mux.HandleFunc("/api/whatsapp/webhook", handler.Webhook)
 

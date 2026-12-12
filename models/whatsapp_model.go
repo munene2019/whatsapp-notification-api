@@ -160,10 +160,34 @@ type WhatsAppWebhookPayload struct {
 					PhoneNumberID      string `json:"phone_number_id"`
 				} `json:"metadata"`
 
-				Statuses []WhatsAppWebhookStatus `json:"statuses"`
+				Statuses []WhatsAppWebhookStatus  `json:"statuses"`
+				Messages []WhatsAppWebhookMessage `json:"messages"`
 			} `json:"value"`
 		} `json:"changes"`
 	} `json:"entry"`
+}
+
+type WhatsAppWebhookMessage struct {
+	From      string                `json:"from"`
+	ID        string                `json:"id"`
+	Timestamp string                `json:"timestamp"`
+	Type      string                `json:"type"`
+	Text      *WhatsAppWebhookText  `json:"text,omitempty"`
+	Image     *WhatsAppWebhookMedia `json:"image,omitempty"`
+	Audio     *WhatsAppWebhookMedia `json:"audio,omitempty"`
+	Video     *WhatsAppWebhookMedia `json:"video,omitempty"`
+	Document  *WhatsAppWebhookMedia `json:"document,omitempty"`
+	Sticker   *WhatsAppWebhookMedia `json:"sticker,omitempty"`
+}
+
+type WhatsAppWebhookText struct {
+	Body string `json:"body"`
+}
+
+type WhatsAppWebhookMedia struct {
+	ID       string `json:"id"`
+	MimeType string `json:"mime_type"`
+	Caption  string `json:"caption,omitempty"`
 }
 
 type WhatsAppWebhookStatus struct {

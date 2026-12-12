@@ -22,9 +22,10 @@ import (
 )
 
 type WhatsAppHandler struct {
-	Service    *services.WhatsAppService
-	Repository *repositories.ScheduledRepository
-	Config     *config.Config
+	Service            *services.WhatsAppService
+	Repository         *repositories.ScheduledRepository
+	IncomingRepository *repositories.IncomingMessageRepository
+	Config             *config.Config
 }
 
 func NewWhatsAppHandler(
@@ -32,11 +33,19 @@ func NewWhatsAppHandler(
 	repository *repositories.ScheduledRepository,
 	cfg *config.Config,
 ) *WhatsAppHandler {
-	return &WhatsAppHandler{
+	handler := &WhatsAppHandler{
 		Service:    service,
 		Repository: repository,
 		Config:     cfg,
 	}
+
+	if repository != nil && repository.DB != nil {
+		handler.IncomingRepository = repositories.NewIncomingMessageRepository(
+			repository.DB,
+		)
+	}
+
+	return handler
 }
 
 // Get the authenticated merchant ID from the API-key middleware.
@@ -234,7 +243,6 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify account ownership before processing any recipients.
 	if err := h.Service.ValidateAccountForMerchant(
 		r.Context(),
 		request.WhatsAppAccountID,
@@ -740,7 +748,7 @@ func (h *WhatsAppHandler) CancelScheduled(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// Webhook handles Meta webhook verification and delivery-status notifications.
+// Webhook handles Meta webhook verification and notifications.
 // This endpoint must remain publicly accessible to Meta.
 func (h *WhatsAppHandler) Webhook(w http.ResponseWriter, r *http.Request) {
 	log.Println("========== WEBHOOK ROUTE HIT ==========")
@@ -841,11 +849,72 @@ func (h *WhatsAppHandler) receiveWebhook(w http.ResponseWriter, r *http.Request)
 	log.Printf("Webhook object: %s", payload.Object)
 
 	statusCount := 0
+	incomingCount := 0
 
 	for _, entry := range payload.Entry {
 		for _, change := range entry.Changes {
 			log.Printf("Webhook field: %s", change.Field)
 
+			phoneNumberID := strings.TrimSpace(change.Value.Metadata.PhoneNumberID)
+
+			// Process incoming messages.
+			for _, message := range change.Value.Messages {
+				incomingCount++
+
+				if h.IncomingRepository == nil {
+					log.Println("ERROR: Incoming message repository is not configured")
+					continue
+				}
+
+				if phoneNumberID == "" {
+					log.Println("ERROR: Incoming message has no phone_number_id")
+					continue
+				}
+
+				timestamp, err := strconv.ParseInt(message.Timestamp, 10, 64)
+				if err != nil {
+					log.Printf(
+						"ERROR: Invalid incoming message timestamp for %s: %v",
+						message.ID,
+						err,
+					)
+					continue
+				}
+
+				receivedAt := time.Unix(timestamp, 0).UTC()
+
+				content, mediaID, mediaMimeType := extractIncomingMessageContent(message)
+
+				incoming := &repositories.IncomingMessage{
+					PhoneNumberID:     phoneNumberID,
+					SenderPhone:       message.From,
+					ProviderMessageID: message.ID,
+					MessageType:       message.Type,
+					MessageContent:    content,
+					MediaID:           mediaID,
+					MediaMimeType:     mediaMimeType,
+					ReceivedAt:        receivedAt,
+				}
+
+				if err := h.IncomingRepository.Save(r.Context(), incoming); err != nil {
+					log.Printf(
+						"INCOMING MESSAGE SAVE FAILED | Message ID: %s | Error: %v",
+						message.ID,
+						err,
+					)
+					continue
+				}
+
+				log.Printf(
+					"INCOMING MESSAGE SAVED | Message ID: %s | Sender: %s | Type: %s | Phone Number ID: %s",
+					message.ID,
+					message.From,
+					message.Type,
+					phoneNumberID,
+				)
+			}
+
+			// Preserve existing outgoing delivery-status processing.
 			for _, status := range change.Value.Statuses {
 				statusCount++
 
@@ -905,13 +974,96 @@ func (h *WhatsAppHandler) receiveWebhook(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	if statusCount == 0 {
-		log.Println("Webhook received successfully, but no message status events were included")
+	if incomingCount == 0 {
+		log.Println("No incoming messages were included in this webhook")
 	}
+
+	if statusCount == 0 {
+		log.Println("No outgoing message status events were included in this webhook")
+	}
+
+	log.Printf(
+		"Webhook processing summary: incoming_messages=%d, status_events=%d",
+		incomingCount,
+		statusCount,
+	)
 
 	log.Println("========== WEBHOOK PROCESSING COMPLETED ==========")
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// extractIncomingMessageContent extracts text and media information
+// from Meta's incoming WhatsApp webhook message.
+func extractIncomingMessageContent(
+	message models.WhatsAppWebhookMessage,
+) (*string, *string, *string) {
+	var content *string
+	var mediaID *string
+	var mediaMimeType *string
+
+	switch strings.ToLower(message.Type) {
+	case "text":
+		if message.Text != nil {
+			value := message.Text.Body
+			content = &value
+		}
+
+	case "image":
+		if message.Image != nil {
+			mediaID = stringPointer(message.Image.ID)
+			mediaMimeType = stringPointer(message.Image.MimeType)
+
+			if message.Image.Caption != "" {
+				value := message.Image.Caption
+				content = &value
+			}
+		}
+
+	case "audio":
+		if message.Audio != nil {
+			mediaID = stringPointer(message.Audio.ID)
+			mediaMimeType = stringPointer(message.Audio.MimeType)
+		}
+
+	case "video":
+		if message.Video != nil {
+			mediaID = stringPointer(message.Video.ID)
+			mediaMimeType = stringPointer(message.Video.MimeType)
+
+			if message.Video.Caption != "" {
+				value := message.Video.Caption
+				content = &value
+			}
+		}
+
+	case "document":
+		if message.Document != nil {
+			mediaID = stringPointer(message.Document.ID)
+			mediaMimeType = stringPointer(message.Document.MimeType)
+
+			if message.Document.Caption != "" {
+				value := message.Document.Caption
+				content = &value
+			}
+		}
+
+	case "sticker":
+		if message.Sticker != nil {
+			mediaID = stringPointer(message.Sticker.ID)
+			mediaMimeType = stringPointer(message.Sticker.MimeType)
+		}
+	}
+
+	return content, mediaID, mediaMimeType
+}
+
+func stringPointer(value string) *string {
+	if value == "" {
+		return nil
+	}
+
+	return &value
 }
 
 func (h *WhatsAppHandler) verifyWebhookSignature(body []byte, signature string) bool {
