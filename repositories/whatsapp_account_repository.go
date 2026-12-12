@@ -24,6 +24,10 @@ func (r *WhatsAppAccountRepository) CreateWhatsAppAccount(
 	account *models.WhatsAppAccount,
 ) (int64, error) {
 
+	if account == nil {
+		return 0, fmt.Errorf("WhatsApp account is required")
+	}
+
 	result, err := r.DB.ExecContext(
 		ctx,
 		`INSERT INTO whatsapp_accounts (
@@ -62,8 +66,8 @@ func (r *WhatsAppAccountRepository) CreateWhatsAppAccount(
 	return id, nil
 }
 
-// CreateOrReconnectWhatsAppAccount creates a new WhatsApp account or
-// reconnects an existing account belonging to the same merchant.
+// CreateOrReconnectWhatsAppAccount creates a new account or reconnects
+// an existing account belonging to the same merchant.
 func (r *WhatsAppAccountRepository) CreateOrReconnectWhatsAppAccount(
 	ctx context.Context,
 	account *models.WhatsAppAccount,
@@ -114,14 +118,12 @@ func (r *WhatsAppAccountRepository) CreateOrReconnectWhatsAppAccount(
 	var accountID int64
 
 	if err == nil {
-		// The phone number already belongs to another merchant.
 		if existingMerchantID != account.MerchantID {
 			return 0, fmt.Errorf(
 				"this WhatsApp phone number is already connected to another merchant",
 			)
 		}
 
-		// Reconnect the existing account owned by this merchant.
 		_, err = tx.ExecContext(
 			ctx,
 			`UPDATE whatsapp_accounts
@@ -152,7 +154,6 @@ func (r *WhatsAppAccountRepository) CreateOrReconnectWhatsAppAccount(
 		accountID = existingID
 
 	} else {
-		// No existing account: create a new one.
 		result, insertErr := tx.ExecContext(
 			ctx,
 			`INSERT INTO whatsapp_accounts (
@@ -195,9 +196,39 @@ func (r *WhatsAppAccountRepository) CreateOrReconnectWhatsAppAccount(
 	return accountID, nil
 }
 
+// GetWhatsAppAccountByID retrieves an account by ID.
+// Use the merchant-scoped method for merchant-authorized operations.
 func (r *WhatsAppAccountRepository) GetWhatsAppAccountByID(
 	ctx context.Context,
 	id int64,
+) (*models.WhatsAppAccount, error) {
+
+	return r.getWhatsAppAccount(ctx, id, 0)
+}
+
+// GetWhatsAppAccountByMerchantID retrieves an account only if
+// it belongs to the specified merchant.
+func (r *WhatsAppAccountRepository) GetWhatsAppAccountByMerchantID(
+	ctx context.Context,
+	accountID int64,
+	merchantID int64,
+) (*models.WhatsAppAccount, error) {
+
+	if accountID <= 0 {
+		return nil, fmt.Errorf("valid WhatsApp account ID is required")
+	}
+
+	if merchantID <= 0 {
+		return nil, fmt.Errorf("valid merchant ID is required")
+	}
+
+	return r.getWhatsAppAccount(ctx, accountID, merchantID)
+}
+
+func (r *WhatsAppAccountRepository) getWhatsAppAccount(
+	ctx context.Context,
+	id int64,
+	merchantID int64,
 ) (*models.WhatsAppAccount, error) {
 
 	account := &models.WhatsAppAccount{}
@@ -209,26 +240,35 @@ func (r *WhatsAppAccountRepository) GetWhatsAppAccountByID(
 	var connectedAt sql.NullTime
 	var disconnectedAt sql.NullTime
 
+	query := `SELECT
+		id,
+		merchant_id,
+		meta_business_id,
+		waba_id,
+		phone_number_id,
+		display_phone_number,
+		verified_name,
+		access_token_encrypted,
+		token_expires_at,
+		connection_status,
+		connected_at,
+		disconnected_at,
+		created_at,
+		updated_at
+	FROM whatsapp_accounts
+	WHERE id = ?`
+
+	args := []any{id}
+
+	if merchantID > 0 {
+		query += ` AND merchant_id = ?`
+		args = append(args, merchantID)
+	}
+
 	err := r.DB.QueryRowContext(
 		ctx,
-		`SELECT
-			id,
-			merchant_id,
-			meta_business_id,
-			waba_id,
-			phone_number_id,
-			display_phone_number,
-			verified_name,
-			access_token_encrypted,
-			token_expires_at,
-			connection_status,
-			connected_at,
-			disconnected_at,
-			created_at,
-			updated_at
-		FROM whatsapp_accounts
-		WHERE id = ?`,
-		id,
+		query,
+		args...,
 	).Scan(
 		&account.ID,
 		&account.MerchantID,
@@ -250,6 +290,7 @@ func (r *WhatsAppAccountRepository) GetWhatsAppAccountByID(
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("WhatsApp account not found")
 		}
+
 		return nil, fmt.Errorf("failed to retrieve WhatsApp account: %w", err)
 	}
 
@@ -291,6 +332,7 @@ func (r *WhatsAppAccountRepository) GetByPhoneNumberID(
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("WhatsApp account not found")
 		}
+
 		return nil, fmt.Errorf("failed to find WhatsApp account: %w", err)
 	}
 
@@ -301,6 +343,10 @@ func (r *WhatsAppAccountRepository) GetAccountsByMerchantID(
 	ctx context.Context,
 	merchantID int64,
 ) ([]models.WhatsAppAccount, error) {
+
+	if merchantID <= 0 {
+		return nil, fmt.Errorf("valid merchant ID is required")
+	}
 
 	rows, err := r.DB.QueryContext(
 		ctx,
@@ -319,10 +365,12 @@ func (r *WhatsAppAccountRepository) GetAccountsByMerchantID(
 
 	for rows.Next() {
 		var id int64
+
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("failed to scan WhatsApp account ID: %w", err)
 		}
+
 		accountIDs = append(accountIDs, id)
 	}
 
@@ -338,10 +386,15 @@ func (r *WhatsAppAccountRepository) GetAccountsByMerchantID(
 	accounts := make([]models.WhatsAppAccount, 0, len(accountIDs))
 
 	for _, id := range accountIDs {
-		account, err := r.GetWhatsAppAccountByID(ctx, id)
+		account, err := r.GetWhatsAppAccountByMerchantID(
+			ctx,
+			id,
+			merchantID,
+		)
 		if err != nil {
 			return nil, err
 		}
+
 		accounts = append(accounts, *account)
 	}
 

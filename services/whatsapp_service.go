@@ -36,10 +36,108 @@ func NewWhatsAppService(
 	}
 }
 
+// ValidateAccountForMerchant verifies that a WhatsApp account
+// belongs to the specified merchant.
+func (s *WhatsAppService) ValidateAccountForMerchant(
+	ctx context.Context,
+	accountID int64,
+	merchantID int64,
+) error {
+	if accountID <= 0 || merchantID <= 0 {
+		return fmt.Errorf("invalid WhatsApp account or merchant ID")
+	}
+
+	if s.accountRepo == nil {
+		return fmt.Errorf("WhatsApp account repository is not configured")
+	}
+
+	account, err := s.accountRepo.GetWhatsAppAccountByMerchantID(
+		ctx,
+		accountID,
+		merchantID,
+	)
+	if err != nil || account == nil {
+		return fmt.Errorf("WhatsApp account does not belong to this merchant")
+	}
+
+	return nil
+}
+
+// SendMessage is retained for internal operations such as the scheduler.
+// API handlers should use SendMessageForMerchant instead.
 func (s *WhatsAppService) SendMessage(
 	ctx context.Context,
 	request models.SendRequest,
 ) (*models.WhatsAppResponse, error) {
+
+	if s.accountRepo == nil {
+		return nil, fmt.Errorf("WhatsApp account repository is not configured")
+	}
+
+	if request.WhatsAppAccountID <= 0 {
+		return nil, fmt.Errorf("a valid WhatsApp account ID is required")
+	}
+
+	account, err := s.accountRepo.GetWhatsAppAccountByID(
+		ctx,
+		request.WhatsAppAccountID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to retrieve WhatsApp account: %w", err)
+	}
+
+	if account == nil {
+		return nil, fmt.Errorf("WhatsApp account not found")
+	}
+
+	return s.sendMessageWithAccount(ctx, request, account)
+}
+
+// SendMessageForMerchant verifies account ownership before sending.
+func (s *WhatsAppService) SendMessageForMerchant(
+	ctx context.Context,
+	merchantID int64,
+	request models.SendRequest,
+) (*models.WhatsAppResponse, error) {
+
+	if merchantID <= 0 {
+		return nil, fmt.Errorf("valid merchant ID is required")
+	}
+
+	if s.accountRepo == nil {
+		return nil, fmt.Errorf("WhatsApp account repository is not configured")
+	}
+
+	if request.WhatsAppAccountID <= 0 {
+		return nil, fmt.Errorf("a valid WhatsApp account ID is required")
+	}
+
+	account, err := s.accountRepo.GetWhatsAppAccountByMerchantID(
+		ctx,
+		request.WhatsAppAccountID,
+		merchantID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("WhatsApp account does not belong to this merchant")
+	}
+
+	if account == nil {
+		return nil, fmt.Errorf("WhatsApp account not found")
+	}
+
+	return s.sendMessageWithAccount(ctx, request, account)
+}
+
+// Shared WhatsApp sending logic.
+func (s *WhatsAppService) sendMessageWithAccount(
+	ctx context.Context,
+	request models.SendRequest,
+	account *models.WhatsAppAccount,
+) (*models.WhatsAppResponse, error) {
+
+	if account == nil {
+		return nil, fmt.Errorf("WhatsApp account not found")
+	}
 
 	// Validate recipient phone number.
 	to := strings.TrimSpace(request.To)
@@ -51,11 +149,6 @@ func (s *WhatsAppService) SendMessage(
 		)
 	}
 
-	// Validate account ID.
-	if request.WhatsAppAccountID <= 0 {
-		return nil, fmt.Errorf("a valid WhatsApp account ID is required")
-	}
-
 	// Validate template details.
 	templateName := strings.TrimSpace(request.Template.Name)
 	if templateName == "" {
@@ -65,24 +158,6 @@ func (s *WhatsAppService) SendMessage(
 	language := strings.TrimSpace(request.Template.Language.Code)
 	if language == "" {
 		return nil, fmt.Errorf("template language code is required")
-	}
-
-	// Ensure the account repository is configured.
-	if s.accountRepo == nil {
-		return nil, fmt.Errorf("WhatsApp account repository is not configured")
-	}
-
-	// Retrieve the merchant's WhatsApp account.
-	account, err := s.accountRepo.GetWhatsAppAccountByID(
-		ctx,
-		request.WhatsAppAccountID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to retrieve WhatsApp account: %w", err)
-	}
-
-	if account == nil {
-		return nil, fmt.Errorf("WhatsApp account not found")
 	}
 
 	// Check account connection status.
@@ -105,25 +180,32 @@ func (s *WhatsAppService) SendMessage(
 		)
 	}
 
-	// Validate the stored encrypted access token.
+	// Validate stored encrypted access token.
 	if strings.TrimSpace(account.AccessTokenEncrypted) == "" {
-		return nil, fmt.Errorf("WhatsApp access token is missing for this account")
+		return nil, fmt.Errorf(
+			"WhatsApp access token is missing for this account",
+		)
 	}
 
-	// Decrypt the merchant's access token.
+	// Decrypt this account's access token.
 	accessToken, err := utils.DecryptToken(account.AccessTokenEncrypted)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt WhatsApp access token: %w", err)
+		return nil, fmt.Errorf(
+			"failed to decrypt WhatsApp access token: %w",
+			err,
+		)
 	}
 
 	if strings.TrimSpace(accessToken) == "" {
 		return nil, fmt.Errorf("decrypted WhatsApp access token is empty")
 	}
 
-	// Get the merchant's phone number ID.
+	// Get this account's phone number ID.
 	phoneNumberID := strings.TrimSpace(account.PhoneNumberID)
 	if phoneNumberID == "" {
-		return nil, fmt.Errorf("WhatsApp phone number ID is missing for this account")
+		return nil, fmt.Errorf(
+			"WhatsApp phone number ID is missing for this account",
+		)
 	}
 
 	// Validate configuration.
@@ -136,7 +218,7 @@ func (s *WhatsAppService) SendMessage(
 		apiVersion = "v25.0"
 	}
 
-	// Build the endpoint using this merchant's phone number ID.
+	// Build endpoint using this account's phone number ID.
 	endpoint := fmt.Sprintf(
 		"https://graph.facebook.com/%s/%s/messages",
 		apiVersion,
@@ -160,7 +242,10 @@ func (s *WhatsAppService) SendMessage(
 	// Convert payload to JSON.
 	jsonPayload, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("failed to encode WhatsApp payload: %w", err)
+		return nil, fmt.Errorf(
+			"failed to encode WhatsApp payload: %w",
+			err,
+		)
 	}
 
 	// Create HTTP request with context.
@@ -171,24 +256,33 @@ func (s *WhatsAppService) SendMessage(
 		bytes.NewBuffer(jsonPayload),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create WhatsApp request: %w", err)
+		return nil, fmt.Errorf(
+			"failed to create WhatsApp request: %w",
+			err,
+		)
 	}
 
-	// Use this merchant's decrypted access token.
+	// Use this account's decrypted access token.
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 
 	// Send request to Meta.
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to WhatsApp API: %w", err)
+		return nil, fmt.Errorf(
+			"failed to connect to WhatsApp API: %w",
+			err,
+		)
 	}
 	defer resp.Body.Close()
 
 	// Read Meta response.
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read WhatsApp response: %w", err)
+		return nil, fmt.Errorf(
+			"failed to read WhatsApp response: %w",
+			err,
+		)
 	}
 
 	// Handle unsuccessful responses.
@@ -204,7 +298,10 @@ func (s *WhatsAppService) SendMessage(
 	var result models.WhatsAppResponse
 
 	if err := json.Unmarshal(responseBody, &result); err != nil {
-		return nil, fmt.Errorf("failed to decode WhatsApp response: %w", err)
+		return nil, fmt.Errorf(
+			"failed to decode WhatsApp response: %w",
+			err,
+		)
 	}
 
 	return &result, nil

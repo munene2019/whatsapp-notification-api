@@ -18,6 +18,50 @@ func NewScheduledRepository(db *sql.DB) *ScheduledRepository {
 	return &ScheduledRepository{DB: db}
 }
 
+func scheduledAccountID(message models.ScheduledMessage) any {
+	if message.WhatsAppAccountID == nil {
+		return nil
+	}
+	return *message.WhatsAppAccountID
+}
+
+// Verify that the WhatsApp account belongs to the merchant.
+// FOR UPDATE keeps the account ownership check within the transaction.
+func validateScheduledAccountOwnership(
+	ctx context.Context,
+	tx *sql.Tx,
+	merchantID int64,
+	accountID *int64,
+) error {
+	if merchantID <= 0 {
+		return fmt.Errorf("invalid merchant ID")
+	}
+
+	if accountID == nil || *accountID <= 0 {
+		return fmt.Errorf("valid WhatsApp account ID is required")
+	}
+
+	var id int64
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT id
+		FROM whatsapp_accounts
+		WHERE id = ? AND merchant_id = ?
+		FOR UPDATE`,
+		*accountID,
+		merchantID,
+	).Scan(&id)
+
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("WhatsApp account does not belong to this merchant")
+	}
+	if err != nil {
+		return fmt.Errorf("failed to validate WhatsApp account ownership: %w", err)
+	}
+
+	return nil
+}
+
 // Insert the matching message_history record inside the same transaction.
 func insertScheduledHistory(
 	ctx context.Context,
@@ -41,7 +85,7 @@ func insertScheduledHistory(
 			status
 		)
 		VALUES (?, ?, ?, ?, 'template', 'scheduled', ?, ?, ?, 'pending')`,
-		message.WhatsAppAccountID,
+		scheduledAccountID(message),
 		message.Recipient,
 		message.TemplateName,
 		message.LanguageCode,
@@ -57,21 +101,15 @@ func insertScheduledHistory(
 	return nil
 }
 
-// Save a single scheduled message and its history record.
-func (r *ScheduledRepository) Create(
+func insertScheduledMessage(
 	ctx context.Context,
-	message models.ScheduledMessage,
-) (*models.ScheduledMessage, error) {
-
-	if len(message.Payload) == 0 || !json.Valid(message.Payload) {
-		return nil, fmt.Errorf("invalid WhatsApp payload")
+	tx *sql.Tx,
+	message *models.ScheduledMessage,
+) error {
+	if message.Payload == nil || len(message.Payload) == 0 ||
+		!json.Valid(message.Payload) {
+		return fmt.Errorf("invalid WhatsApp payload")
 	}
-
-	tx, err := r.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to start transaction: %w", err)
-	}
-	defer tx.Rollback()
 
 	result, err := tx.ExecContext(
 		ctx,
@@ -86,7 +124,7 @@ func (r *ScheduledRepository) Create(
 			status
 		)
 		VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
-		message.WhatsAppAccountID,
+		scheduledAccountID(*message),
 		message.Recipient,
 		message.TemplateName,
 		message.LanguageCode,
@@ -94,18 +132,65 @@ func (r *ScheduledRepository) Create(
 		message.ScheduledAt.UTC(),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to save scheduled message: %w", err)
+		return fmt.Errorf("failed to save scheduled message: %w", err)
 	}
 
 	id, err := result.LastInsertId()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get scheduled message ID: %w", err)
+		return fmt.Errorf("failed to get scheduled message ID: %w", err)
 	}
 
 	message.ID = id
 	message.Status = "pending"
 
-	if err := insertScheduledHistory(ctx, tx, id, message); err != nil {
+	if err := insertScheduledHistory(ctx, tx, id, *message); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// Save a single scheduled message.
+// Retained for internal use; merchant-facing handlers should use CreateForMerchant.
+func (r *ScheduledRepository) Create(
+	ctx context.Context,
+	message models.ScheduledMessage,
+) (*models.ScheduledMessage, error) {
+	return r.create(ctx, 0, message)
+}
+
+// Save a single scheduled message after validating account ownership.
+func (r *ScheduledRepository) CreateForMerchant(
+	ctx context.Context,
+	merchantID int64,
+	message models.ScheduledMessage,
+) (*models.ScheduledMessage, error) {
+	if merchantID <= 0 {
+		return nil, fmt.Errorf("invalid merchant ID")
+	}
+	return r.create(ctx, merchantID, message)
+}
+
+func (r *ScheduledRepository) create(
+	ctx context.Context,
+	merchantID int64,
+	message models.ScheduledMessage,
+) (*models.ScheduledMessage, error) {
+	tx, err := r.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if merchantID > 0 {
+		if err := validateScheduledAccountOwnership(
+			ctx, tx, merchantID, message.WhatsAppAccountID,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := insertScheduledMessage(ctx, tx, &message); err != nil {
 		return nil, err
 	}
 
@@ -117,11 +202,31 @@ func (r *ScheduledRepository) Create(
 }
 
 // Save multiple scheduled messages and their history records in one transaction.
+// Retained for internal use; merchant-facing handlers should use CreateBulkForMerchant.
 func (r *ScheduledRepository) CreateBulk(
 	ctx context.Context,
 	messages []models.ScheduledMessage,
 ) ([]models.ScheduledMessage, error) {
+	return r.createBulk(ctx, 0, messages)
+}
 
+// Save multiple scheduled messages after validating ownership of every account.
+func (r *ScheduledRepository) CreateBulkForMerchant(
+	ctx context.Context,
+	merchantID int64,
+	messages []models.ScheduledMessage,
+) ([]models.ScheduledMessage, error) {
+	if merchantID <= 0 {
+		return nil, fmt.Errorf("invalid merchant ID")
+	}
+	return r.createBulk(ctx, merchantID, messages)
+}
+
+func (r *ScheduledRepository) createBulk(
+	ctx context.Context,
+	merchantID int64,
+	messages []models.ScheduledMessage,
+) ([]models.ScheduledMessage, error) {
 	tx, err := r.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start transaction: %w", err)
@@ -129,53 +234,21 @@ func (r *ScheduledRepository) CreateBulk(
 	defer tx.Rollback()
 
 	for i := range messages {
-		if len(messages[i].Payload) == 0 ||
-			!json.Valid(messages[i].Payload) {
-			return nil, fmt.Errorf(
-				"invalid payload for recipient %s",
-				messages[i].Recipient,
-			)
+		if merchantID > 0 {
+			if err := validateScheduledAccountOwnership(
+				ctx, tx, merchantID, messages[i].WhatsAppAccountID,
+			); err != nil {
+				return nil, fmt.Errorf(
+					"account validation failed for recipient %s: %w",
+					messages[i].Recipient,
+					err,
+				)
+			}
 		}
 
-		result, err := tx.ExecContext(
-			ctx,
-			`INSERT INTO scheduled_messages
-			(
-				whatsapp_account_id,
-				recipient,
-				template_name,
-				language_code,
-				payload,
-				scheduled_at,
-				status
-			)
-			VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
-			messages[i].WhatsAppAccountID,
-			messages[i].Recipient,
-			messages[i].TemplateName,
-			messages[i].LanguageCode,
-			string(messages[i].Payload),
-			messages[i].ScheduledAt.UTC(),
-		)
-		if err != nil {
+		if err := insertScheduledMessage(ctx, tx, &messages[i]); err != nil {
 			return nil, fmt.Errorf(
 				"failed to save scheduled message for %s: %w",
-				messages[i].Recipient,
-				err,
-			)
-		}
-
-		id, err := result.LastInsertId()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get inserted ID: %w", err)
-		}
-
-		messages[i].ID = id
-		messages[i].Status = "pending"
-
-		if err := insertScheduledHistory(ctx, tx, id, messages[i]); err != nil {
-			return nil, fmt.Errorf(
-				"failed to save history for %s: %w",
 				messages[i].Recipient,
 				err,
 			)
@@ -189,30 +262,72 @@ func (r *ScheduledRepository) CreateBulk(
 	return messages, nil
 }
 
-// Retrieve scheduled messages.
+// Retrieve all scheduled messages.
+// Retained for internal scheduler use.
 func (r *ScheduledRepository) GetAll(
 	ctx context.Context,
 ) ([]models.ScheduledMessage, error) {
-
-	rows, err := r.DB.QueryContext(
+	return r.getScheduledMessages(
 		ctx,
 		`SELECT
-			id,
-			whatsapp_account_id,
-			recipient,
-			template_name,
-			language_code,
-			payload,
-			scheduled_at,
-			status,
-			attempts,
-			error_message,
-			provider_message_id,
-			created_at,
-			updated_at
-		FROM scheduled_messages
-		ORDER BY scheduled_at ASC`,
+			sm.id,
+			sm.whatsapp_account_id,
+			sm.recipient,
+			sm.template_name,
+			sm.language_code,
+			sm.payload,
+			sm.scheduled_at,
+			sm.status,
+			sm.attempts,
+			sm.error_message,
+			sm.provider_message_id,
+			sm.created_at,
+			sm.updated_at
+		FROM scheduled_messages sm
+		ORDER BY sm.scheduled_at ASC`,
 	)
+}
+
+// Retrieve scheduled messages belonging to one merchant.
+func (r *ScheduledRepository) GetAllByMerchantID(
+	ctx context.Context,
+	merchantID int64,
+) ([]models.ScheduledMessage, error) {
+	if merchantID <= 0 {
+		return nil, fmt.Errorf("invalid merchant ID")
+	}
+
+	return r.getScheduledMessages(
+		ctx,
+		`SELECT
+			sm.id,
+			sm.whatsapp_account_id,
+			sm.recipient,
+			sm.template_name,
+			sm.language_code,
+			sm.payload,
+			sm.scheduled_at,
+			sm.status,
+			sm.attempts,
+			sm.error_message,
+			sm.provider_message_id,
+			sm.created_at,
+			sm.updated_at
+		FROM scheduled_messages sm
+		INNER JOIN whatsapp_accounts wa
+			ON wa.id = sm.whatsapp_account_id
+		WHERE wa.merchant_id = ?
+		ORDER BY sm.scheduled_at ASC`,
+		merchantID,
+	)
+}
+
+func (r *ScheduledRepository) getScheduledMessages(
+	ctx context.Context,
+	query string,
+	args ...any,
+) ([]models.ScheduledMessage, error) {
+	rows, err := r.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve scheduled messages: %w", err)
 	}
@@ -240,7 +355,6 @@ func (r *ScheduledRepository) GetByID(
 	ctx context.Context,
 	id int64,
 ) (*models.ScheduledMessage, error) {
-
 	row := r.DB.QueryRowContext(
 		ctx,
 		`SELECT
@@ -275,7 +389,6 @@ func (r *ScheduledRepository) ClaimDue(
 	ctx context.Context,
 	limit int,
 ) ([]models.ScheduledMessage, error) {
-
 	if limit <= 0 {
 		return nil, fmt.Errorf("limit must be greater than zero")
 	}
@@ -365,7 +478,6 @@ func (r *ScheduledRepository) MarkSent(
 	id int64,
 	providerMessageID string,
 ) error {
-
 	if providerMessageID == "" {
 		return fmt.Errorf("provider message ID is required")
 	}
@@ -424,7 +536,6 @@ func (r *ScheduledRepository) MarkFailed(
 	id int64,
 	messageError string,
 ) error {
-
 	tx, err := r.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -469,23 +580,70 @@ func (r *ScheduledRepository) MarkFailed(
 }
 
 // Cancel a pending scheduled message.
+// Retained for internal use; merchant-facing handlers should use CancelByMerchantID.
 func (r *ScheduledRepository) Cancel(
 	ctx context.Context,
 	id int64,
 ) error {
+	return r.cancel(ctx, id, 0)
+}
 
+// Cancel a pending scheduled message only if it belongs to the merchant.
+func (r *ScheduledRepository) CancelByMerchantID(
+	ctx context.Context,
+	id int64,
+	merchantID int64,
+) error {
+	if merchantID <= 0 {
+		return fmt.Errorf("invalid merchant ID")
+	}
+	return r.cancel(ctx, id, merchantID)
+}
+
+func (r *ScheduledRepository) cancel(
+	ctx context.Context,
+	id int64,
+	merchantID int64,
+) error {
 	tx, err := r.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
+	// Lock and verify the scheduled message before changing its status.
+	var messageID int64
+	query := `SELECT sm.id
+		FROM scheduled_messages sm`
+
+	if merchantID > 0 {
+		query += ` INNER JOIN whatsapp_accounts wa
+			ON wa.id = sm.whatsapp_account_id`
+	}
+
+	query += ` WHERE sm.id = ? AND sm.status = 'pending'`
+
+	args := []any{id}
+	if merchantID > 0 {
+		query += ` AND wa.merchant_id = ?`
+		args = append(args, merchantID)
+	}
+	query += ` FOR UPDATE`
+
+	err = tx.QueryRowContext(ctx, query, args...).Scan(&messageID)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("message not found, does not belong to this merchant, or is no longer pending")
+	}
+	if err != nil {
+		return fmt.Errorf("failed to validate scheduled message: %w", err)
+	}
+
 	result, err := tx.ExecContext(
 		ctx,
 		`UPDATE scheduled_messages
 		SET status = 'cancelled'
 		WHERE id = ? AND status = 'pending'`,
-		id,
+		messageID,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to cancel scheduled message: %w", err)
@@ -500,7 +658,7 @@ func (r *ScheduledRepository) Cancel(
 		`UPDATE message_history
 		SET status = 'cancelled'
 		WHERE scheduled_message_id = ? AND status = 'pending'`,
-		id,
+		messageID,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to update cancelled message history: %w", err)
@@ -517,7 +675,6 @@ func (r *ScheduledRepository) Cancel(
 func scanScheduledMessage(scanner interface {
 	Scan(dest ...any) error
 }) (models.ScheduledMessage, error) {
-
 	var message models.ScheduledMessage
 	var payload []byte
 	var accountID sql.NullInt64
@@ -552,6 +709,7 @@ func scanScheduledMessage(scanner interface {
 	if errorMessage.Valid {
 		message.ErrorMessage = &errorMessage.String
 	}
+
 	if providerMessageID.Valid {
 		message.ProviderMessageID = &providerMessageID.String
 	}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"whatsapp-notification-api/config"
+	"whatsapp-notification-api/middleware"
 	"whatsapp-notification-api/models"
 	"whatsapp-notification-api/repositories"
 	"whatsapp-notification-api/services"
@@ -38,6 +39,20 @@ func NewWhatsAppHandler(
 	}
 }
 
+// Get the authenticated merchant ID from the API-key middleware.
+func getMerchantID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	merchantID, ok := middleware.GetAuthenticatedMerchantID(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]interface{}{
+			"success": false,
+			"error":   "Merchant authentication required",
+		})
+		return 0, false
+	}
+
+	return merchantID, true
+}
+
 // Send handles a single WhatsApp message.
 func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -45,6 +60,11 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 			"success": false,
 			"error":   "Method not allowed",
 		})
+		return
+	}
+
+	merchantID, ok := getMerchantID(w, r)
+	if !ok {
 		return
 	}
 
@@ -67,6 +87,18 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 	}
 
 	request.To = strings.TrimSpace(request.To)
+
+	if err := h.Service.ValidateAccountForMerchant(
+		r.Context(),
+		request.WhatsAppAccountID,
+		merchantID,
+	); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
 
 	payload, err := json.Marshal(request)
 	if err != nil {
@@ -93,7 +125,11 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.Service.SendMessage(r.Context(), request)
+	result, err := h.Service.SendMessageForMerchant(
+		r.Context(),
+		merchantID,
+		request,
+	)
 
 	if err != nil {
 		updateErr := h.Repository.UpdateImmediateHistory(
@@ -151,6 +187,11 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	merchantID, ok := getMerchantID(w, r)
+	if !ok {
+		return
+	}
+
 	var request models.BulkRequest
 
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -193,6 +234,19 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Verify account ownership before processing any recipients.
+	if err := h.Service.ValidateAccountForMerchant(
+		r.Context(),
+		request.WhatsAppAccountID,
+		merchantID,
+	); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
+
 	results := make([]map[string]interface{}, 0, len(request.Recipients))
 	successCount := 0
 	failureCount := 0
@@ -218,7 +272,6 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		payload, err := json.Marshal(sendRequest)
 		if err != nil {
 			failureCount++
-
 			results = append(results, map[string]interface{}{
 				"to":      recipient,
 				"success": false,
@@ -238,7 +291,6 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 
 		if err != nil {
 			failureCount++
-
 			log.Printf("Failed to save history for %s: %v", recipient, err)
 
 			results = append(results, map[string]interface{}{
@@ -275,7 +327,11 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		result, err := h.Service.SendMessage(r.Context(), sendRequest)
+		result, err := h.Service.SendMessageForMerchant(
+			r.Context(),
+			merchantID,
+			sendRequest,
+		)
 
 		if err != nil {
 			failureCount++
@@ -353,6 +409,11 @@ func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	merchantID, ok := getMerchantID(w, r)
+	if !ok {
+		return
+	}
+
 	var request models.ScheduleRequest
 
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -414,9 +475,13 @@ func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		ScheduledAt:       request.ScheduledAt.UTC(),
 	}
 
-	saved, err := h.Repository.Create(r.Context(), message)
+	saved, err := h.Repository.CreateForMerchant(
+		r.Context(),
+		merchantID,
+		message,
+	)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
 			"success": false,
 			"error":   err.Error(),
 		})
@@ -437,6 +502,11 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 			"success": false,
 			"error":   "Method not allowed",
 		})
+		return
+	}
+
+	merchantID, ok := getMerchantID(w, r)
+	if !ok {
 		return
 	}
 
@@ -557,9 +627,13 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	saved, err := h.Repository.CreateBulk(r.Context(), messages)
+	saved, err := h.Repository.CreateBulkForMerchant(
+		r.Context(),
+		merchantID,
+		messages,
+	)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
 			"success": false,
 			"error":   err.Error(),
 		})
@@ -584,7 +658,7 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GetScheduled retrieves scheduled messages.
+// GetScheduled retrieves only the authenticated merchant's scheduled messages.
 func (h *WhatsAppHandler) GetScheduled(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{
@@ -594,7 +668,15 @@ func (h *WhatsAppHandler) GetScheduled(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	messages, err := h.Repository.GetAll(r.Context())
+	merchantID, ok := getMerchantID(w, r)
+	if !ok {
+		return
+	}
+
+	messages, err := h.Repository.GetAllByMerchantID(
+		r.Context(),
+		merchantID,
+	)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 			"success": false,
@@ -610,13 +692,18 @@ func (h *WhatsAppHandler) GetScheduled(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// CancelScheduled cancels a pending scheduled message.
+// CancelScheduled cancels only the authenticated merchant's pending message.
 func (h *WhatsAppHandler) CancelScheduled(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{
 			"success": false,
 			"error":   "Method not allowed",
 		})
+		return
+	}
+
+	merchantID, ok := getMerchantID(w, r)
+	if !ok {
 		return
 	}
 
@@ -634,7 +721,11 @@ func (h *WhatsAppHandler) CancelScheduled(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if err := h.Repository.Cancel(r.Context(), id); err != nil {
+	if err := h.Repository.CancelByMerchantID(
+		r.Context(),
+		id,
+		merchantID,
+	); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]interface{}{
 			"success": false,
 			"error":   err.Error(),
@@ -650,6 +741,7 @@ func (h *WhatsAppHandler) CancelScheduled(w http.ResponseWriter, r *http.Request
 }
 
 // Webhook handles Meta webhook verification and delivery-status notifications.
+// This endpoint must remain publicly accessible to Meta.
 func (h *WhatsAppHandler) Webhook(w http.ResponseWriter, r *http.Request) {
 	log.Println("========== WEBHOOK ROUTE HIT ==========")
 	log.Printf("Method: %s", r.Method)
@@ -674,7 +766,6 @@ func (h *WhatsAppHandler) Webhook(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// verifyWebhook handles Meta's initial webhook subscription verification.
 func (h *WhatsAppHandler) verifyWebhook(w http.ResponseWriter, r *http.Request) {
 	log.Println("========== WEBHOOK VERIFICATION ==========")
 
@@ -709,7 +800,6 @@ func (h *WhatsAppHandler) verifyWebhook(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-// receiveWebhook validates the signature and processes status notifications.
 func (h *WhatsAppHandler) receiveWebhook(w http.ResponseWriter, r *http.Request) {
 	log.Println("========== WHATSAPP WEBHOOK RECEIVED ==========")
 	log.Printf("Method: %s", r.Method)
@@ -824,7 +914,6 @@ func (h *WhatsAppHandler) receiveWebhook(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusOK)
 }
 
-// verifyWebhookSignature validates Meta's X-Hub-Signature-256 header.
 func (h *WhatsAppHandler) verifyWebhookSignature(body []byte, signature string) bool {
 	if h.Config == nil || h.Config.WhatsAppAppSecret == "" {
 		return false
@@ -847,7 +936,6 @@ func (h *WhatsAppHandler) verifyWebhookSignature(body []byte, signature string) 
 	return hmac.Equal(providedSignature, expectedSignature)
 }
 
-// webhookErrorMessage extracts error details from a failed status notification.
 func webhookErrorMessage(errors []struct {
 	Code    int    `json:"code"`
 	Title   string `json:"title"`
@@ -882,7 +970,6 @@ func webhookErrorMessage(errors []struct {
 	return strings.Join(messages, "; ")
 }
 
-// getProviderMessageID extracts the Meta message ID.
 func getProviderMessageID(response *models.WhatsAppResponse) string {
 	if response == nil || len(response.Messages) == 0 {
 		return ""
@@ -891,7 +978,6 @@ func getProviderMessageID(response *models.WhatsAppResponse) string {
 	return response.Messages[0].ID
 }
 
-// Validate scheduled message details.
 func validateSchedule(
 	recipient string,
 	template models.Template,
@@ -918,7 +1004,6 @@ func validateSchedule(
 	return nil
 }
 
-// Write JSON responses.
 func writeJSON(
 	w http.ResponseWriter,
 	statusCode int,
@@ -932,7 +1017,7 @@ func writeJSON(
 	}
 }
 
-// GetMessageHistory retrieves message history.
+// GetMessageHistory retrieves only the authenticated merchant's message history.
 func (h *WhatsAppHandler) GetMessageHistory(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -945,7 +1030,15 @@ func (h *WhatsAppHandler) GetMessageHistory(
 		return
 	}
 
-	history, err := h.Repository.GetMessageHistory(r.Context())
+	merchantID, ok := getMerchantID(w, r)
+	if !ok {
+		return
+	}
+
+	history, err := h.Repository.GetMessageHistoryByMerchantID(
+		r.Context(),
+		merchantID,
+	)
 	if err != nil {
 		log.Printf("Failed to retrieve message history: %v", err)
 

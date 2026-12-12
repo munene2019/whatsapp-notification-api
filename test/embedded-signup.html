@@ -1,127 +1,281 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>WhatsApp Embedded Signup Test</title>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 850px;
+            margin: 40px auto;
+            padding: 20px;
+            background: #f5f5f5;
+        }
+
+        .container {
+            background: white;
+            padding: 25px;
+            border-radius: 8px;
+        }
+
+        button {
+            background: #1877f2;
+            color: white;
+            border: none;
+            padding: 12px 22px;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 16px;
+        }
+
+        button:disabled {
+            background: #999;
+            cursor: not-allowed;
+        }
+
+        #status {
+            margin-top: 20px;
+            padding: 12px;
+            background: #f0f0f0;
+            border-radius: 5px;
+            white-space: pre-wrap;
+        }
+
+        #diagnostics {
+            margin-top: 20px;
+            padding: 15px;
+            background: #111;
+            color: #00ff80;
+            border-radius: 5px;
+            min-height: 150px;
+            max-height: 400px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            font-family: Consolas, monospace;
+            font-size: 13px;
+        }
+    </style>
 </head>
+
 <body>
 
-<h2>WhatsApp Embedded Signup Test</h2>
-<p>Merchant ID: 1</p>
+<div class="container">
 
-<button id="connectButton" disabled>Loading Meta SDK...</button>
+    <h2>WhatsApp Embedded Signup Test</h2>
 
-<h3>Status</h3>
-<pre id="status">Initializing...</pre>
+    <p>Merchant ID: 1</p>
 
-<h3>Meta Event Diagnostics</h3>
-<pre id="debug">Waiting for Meta events...</pre>
+    <button id="connectBtn" disabled>
+        Loading Facebook SDK...
+    </button>
+
+    <h3>Status</h3>
+    <div id="status">Initializing...</div>
+
+    <h3>Meta Event Diagnostics</h3>
+    <div id="diagnostics"></div>
+
+</div>
 
 <script>
+    // ==========================================
+    // CONFIGURATION
+    // ==========================================
+
     const APP_ID = "2473691359827380";
-    const CONFIG_ID = "1841144497195039";
+    const CONFIG_ID = "1630383961735150";
     const GRAPH_API_VERSION = "v27.0";
     const MERCHANT_ID = 1;
 
+    const BACKEND_URL = "";
+
+    // How long to wait for the IDs after the code arrives.
+    // The code expires after 30 seconds, so keep this short.
+    const DETAILS_WAIT_MS = 2000;
+
+    // ==========================================
+    // STATE
+    // ==========================================
+
     let authorizationCode = null;
     let signupDetails = null;
-    let requestSent = false;
+    let signupSubmitted = false;
+    let signupAborted = false;
+    let submitTimer = null;
 
-    const statusElement = document.getElementById("status");
-    const debugElement = document.getElementById("debug");
-    const connectButton = document.getElementById("connectButton");
+    const connectBtn = document.getElementById("connectBtn");
+    const statusDiv = document.getElementById("status");
+    const diagnosticsDiv = document.getElementById("diagnostics");
 
-    function showStatus(message) {
-        statusElement.textContent = message;
+    // ==========================================
+    // LOGGING
+    // ==========================================
+
+    // Hide authorization codes so logs are safe to share.
+    function redact(text) {
+        return text
+            .replace(/(^|[?&])code=[^&\s"]+/g, "$1code=[REDACTED]")
+            .replace(/"code":\s*"[^"]+"/g, '"code": "[REDACTED]"');
     }
 
-    function logDebug(message) {
-        debugElement.textContent += "\n" + message;
-    }
+    function logDebug(message, data = null) {
+        const timestamp = new Date().toLocaleTimeString();
 
-    function isFacebookOrigin(origin) {
-        try {
-            const hostname = new URL(origin).hostname;
+        let output = `[${timestamp}] ${message}`;
 
-            return hostname === "facebook.com" ||
-                hostname.endsWith(".facebook.com");
-        } catch {
-            return false;
+        if (data !== null) {
+            if (typeof data === "string") {
+                output += "\n" + data;
+            } else {
+                try {
+                    output += "\n" + JSON.stringify(data, null, 2);
+                } catch (error) {
+                    output += "\n" + String(data);
+                }
+            }
         }
+
+        output = redact(output);
+
+        diagnosticsDiv.textContent += output + "\n\n";
+        diagnosticsDiv.scrollTop = diagnosticsDiv.scrollHeight;
+
+        console.log(output);
     }
+
+    function updateStatus(message) {
+        statusDiv.textContent = message;
+        logDebug("STATUS: " + message);
+    }
+
+    // ==========================================
+    // FACEBOOK SDK INITIALIZATION
+    // ==========================================
 
     window.fbAsyncInit = function () {
         FB.init({
             appId: APP_ID,
             autoLogAppEvents: true,
-            xfbml: false,
+            xfbml: true,
             version: GRAPH_API_VERSION
         });
 
-        connectButton.disabled = false;
-        connectButton.textContent = "Connect WhatsApp";
+        logDebug("Facebook SDK initialized successfully.");
 
-        showStatus("Meta SDK ready. Click Connect WhatsApp.");
+        connectBtn.disabled = false;
+        connectBtn.textContent = "Connect WhatsApp";
+
+        updateStatus("Ready to connect WhatsApp.");
     };
 
-    connectButton.addEventListener("click", function () {
+    // Load Facebook SDK
+    (function (d, s, id) {
+        let js;
+        const fjs = d.getElementsByTagName(s)[0];
+
+        if (d.getElementById(id)) {
+            return;
+        }
+
+        js = d.createElement(s);
+        js.id = id;
+        js.src = "https://connect.facebook.net/en_US/sdk.js";
+
+        fjs.parentNode.insertBefore(js, fjs);
+
+    }(document, "script", "facebook-jssdk"));
+
+    // ==========================================
+    // START EMBEDDED SIGNUP
+    // ==========================================
+
+    connectBtn.addEventListener("click", function () {
+
         authorizationCode = null;
         signupDetails = null;
-        requestSent = false;
+        signupSubmitted = false;
+        signupAborted = false;
+        clearTimeout(submitTimer);
 
-        connectButton.disabled = true;
-        debugElement.textContent = "Starting a new signup attempt...";
+        diagnosticsDiv.textContent = "";
 
-        showStatus("Opening Meta signup...");
+        logDebug("Starting a new signup attempt...");
+        logDebug("Using Configuration ID: " + CONFIG_ID);
+
+        connectBtn.disabled = true;
+
+        updateStatus("Opening Meta WhatsApp signup...");
 
         FB.login(function (response) {
-            if (response.authResponse && response.authResponse.code) {
-                authorizationCode = response.authResponse.code;
 
-                logDebug("Authorization code received.");
+            logDebug("FB.login callback received.", response);
 
-                showStatus(
-                    "Authorization received. Waiting for WhatsApp account details..."
-                );
+            const code = response?.authResponse?.code;
 
+            if (!code) {
+                updateStatus("Signup was cancelled or authorization failed.");
+                connectBtn.disabled = false;
+                return;
+            }
+
+            authorizationCode = code;
+
+            updateStatus(
+                "Authorization received. Waiting for WhatsApp account details..."
+            );
+
+            if (signupDetails) {
                 submitSignupDetails();
             } else {
-                connectButton.disabled = false;
-
-                showStatus(
-                    "Meta login cancelled or no authorization code returned."
-                );
-
-                logDebug("FB.login returned no authorization code.");
+                submitTimer = setTimeout(submitSignupDetails, DETAILS_WAIT_MS);
             }
+
         }, {
             config_id: CONFIG_ID,
-            auth_type: "rerequest",
             response_type: "code",
             override_default_response_type: true,
             extras: {
-                setup: {}
+                setup: {},
+                sessionInfoVersion: "3"
             }
         });
+
     });
 
-    // Listen for WhatsApp Embedded Signup events.
+    // ==========================================
+    // RECEIVE META EMBEDDED SIGNUP EVENTS
+    // ==========================================
+
+    function isFacebookOrigin(origin) {
+        try {
+            const host = new URL(origin).hostname;
+            return host === "facebook.com" || host.endsWith(".facebook.com");
+        } catch (error) {
+            return false;
+        }
+    }
+
     window.addEventListener("message", function (event) {
+
         if (!isFacebookOrigin(event.origin)) {
             return;
         }
 
+        logDebug(
+            "FACEBOOK RAW MESSAGE RECEIVED FROM: " + event.origin,
+            event.data
+        );
+
         let data = event.data;
 
-        // Ignore non-JSON Facebook SDK messages.
         if (typeof data === "string") {
             try {
                 data = JSON.parse(data);
-            } catch {
-                logDebug("Ignored non-JSON Facebook SDK message.");
-                return;
+            } catch (error) {
+                return; // Normal SDK message, not JSON.
             }
         }
 
@@ -129,61 +283,79 @@
             return;
         }
 
-        logDebug("WhatsApp event: " + data.event);
-        logDebug("Event data: " + JSON.stringify(data.data || {}));
+        logDebug("WHATSAPP EMBEDDED SIGNUP EVENT RECEIVED:", data);
 
-        if (data.event === "FINISH") {
-            signupDetails = data.data || {};
+        const eventName = data.event || "";
+        const eventData = data.data || {};
 
-            showStatus(
-                "WhatsApp signup completed. Preparing backend request..."
+        if (eventName.startsWith("FINISH")) {
+
+            signupDetails = {
+                waba_id: eventData.waba_id || "",
+                phone_number_id: eventData.phone_number_id || "",
+                meta_business_id: eventData.business_id || ""
+            };
+
+            logDebug("EXTRACTED SIGNUP DETAILS:", signupDetails);
+
+            updateStatus(
+                "WhatsApp signup completed. Processing account details..."
             );
 
             submitSignupDetails();
 
-        } else if (data.event === "CANCEL") {
-            connectButton.disabled = false;
+        } else if (eventName === "CANCEL" || eventName === "ERROR") {
 
-            showStatus(
-                "Signup cancelled at: " +
-                ((data.data || {}).current_step || "Unknown step")
+            signupAborted = true;
+            clearTimeout(submitTimer);
+
+            logDebug("WHATSAPP SIGNUP " + eventName + ":", eventData);
+
+            updateStatus(
+                eventData.error_message
+                    ? "Meta reported an error: " + eventData.error_message
+                    : "WhatsApp signup was cancelled."
             );
 
-        } else if (data.event === "ERROR") {
-            connectButton.disabled = false;
+            connectBtn.disabled = false;
 
-            showStatus(
-                "Meta signup error: " +
-                JSON.stringify(data.data || {})
-            );
+        } else {
+            logDebug("Unrecognized WhatsApp signup event:", data);
         }
     });
 
+    // ==========================================
+    // SEND SIGNUP DETAILS TO GO BACKEND
+    // ==========================================
+
     async function submitSignupDetails() {
-        if (
-            requestSent ||
-            !authorizationCode ||
-            !signupDetails ||
-            !signupDetails.waba_id ||
-            !signupDetails.phone_number_id
-        ) {
+
+        if (signupSubmitted || signupAborted || !authorizationCode) {
             return;
         }
 
-        requestSent = true;
+        signupSubmitted = true;
+        clearTimeout(submitTimer);
 
+        // Empty IDs tell the backend to look them up from the token.
         const requestBody = {
             code: authorizationCode,
-            waba_id: signupDetails.waba_id,
-            phone_number_id: signupDetails.phone_number_id,
-            meta_business_id: signupDetails.business_id || ""
+            waba_id: signupDetails?.waba_id || "",
+            phone_number_id: signupDetails?.phone_number_id || "",
+            meta_business_id: signupDetails?.meta_business_id || ""
         };
 
-        showStatus("Sending connection details to your Go backend...");
+        // A code can only be used once.
+        authorizationCode = null;
+
+        updateStatus("Sending WhatsApp account details to backend...");
+
+        logDebug("SENDING REQUEST TO GO BACKEND:", requestBody);
 
         try {
+
             const response = await fetch(
-                `/api/merchants/${MERCHANT_ID}/whatsapp/connect`,
+                `${BACKEND_URL}/api/merchants/${MERCHANT_ID}/whatsapp/connect`,
                 {
                     method: "POST",
                     headers: {
@@ -193,29 +365,42 @@
                 }
             );
 
-            const result = await response.json();
+            const responseText = await response.text();
 
-            showStatus(
-                response.ok && result.success
-                    ? "SUCCESS: WhatsApp account connected!\n\n" +
-                    JSON.stringify(result, null, 2)
-                    : "Backend error:\n\n" +
-                    JSON.stringify(result, null, 2)
-            );
+            logDebug("BACKEND HTTP STATUS:", String(response.status));
+            logDebug("BACKEND RAW RESPONSE:", responseText);
 
-            if (!response.ok || !result.success) {
-                connectButton.disabled = false;
+            if (!response.ok) {
+                updateStatus(
+                    "Backend connection failed. HTTP status: " +
+                    response.status + ". Start the signup again to retry."
+                );
+
+                connectBtn.disabled = false;
+                return;
             }
 
+            updateStatus(
+                "WhatsApp account successfully connected to Merchant " +
+                MERCHANT_ID + "."
+            );
+
+            connectBtn.textContent = "WhatsApp Connected";
+            connectBtn.disabled = true;
+
         } catch (error) {
-            showStatus("Could not contact backend: " + error.message);
-            connectButton.disabled = false;
+
+            logDebug("BACKEND REQUEST ERROR:", error.message);
+
+            updateStatus(
+                "Could not connect to backend: " + error.message +
+                ". Start the signup again to retry."
+            );
+
+            connectBtn.disabled = false;
         }
     }
-</script>
 
-<script async defer crossorigin="anonymous"
-        src="https://connect.facebook.net/en_US/sdk.js">
 </script>
 
 </body>

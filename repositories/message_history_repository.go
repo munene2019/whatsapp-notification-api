@@ -19,7 +19,6 @@ func (r *ScheduledRepository) CreateImmediateHistory(
 	languageCode string,
 	payload json.RawMessage,
 ) (int64, error) {
-
 	if len(payload) == 0 || !json.Valid(payload) {
 		return 0, fmt.Errorf("invalid WhatsApp payload")
 	}
@@ -44,7 +43,6 @@ func (r *ScheduledRepository) CreateImmediateHistory(
 		languageCode,
 		string(payload),
 	)
-
 	if err != nil {
 		return 0, fmt.Errorf("failed to save message history: %w", err)
 	}
@@ -65,7 +63,6 @@ func (r *ScheduledRepository) UpdateImmediateHistory(
 	providerMessageID string,
 	messageError string,
 ) error {
-
 	if status != "accepted" && status != "failed" {
 		return fmt.Errorf("invalid immediate message status: %s", status)
 	}
@@ -87,7 +84,6 @@ func (r *ScheduledRepository) UpdateImmediateHistory(
 		status,
 		id,
 	)
-
 	if err != nil {
 		return fmt.Errorf("failed to update message history: %w", err)
 	}
@@ -104,7 +100,6 @@ func (r *ScheduledRepository) UpdateWebhookStatus(
 	eventTime time.Time,
 	messageError string,
 ) error {
-
 	if providerMessageID == "" {
 		return fmt.Errorf("provider message ID is required")
 	}
@@ -170,7 +165,6 @@ func (r *ScheduledRepository) UpdateWebhookStatus(
 		messageError,
 		providerMessageID,
 	)
-
 	if err != nil {
 		return fmt.Errorf("failed to update webhook message status: %w", err)
 	}
@@ -190,37 +184,85 @@ func (r *ScheduledRepository) UpdateWebhookStatus(
 	return nil
 }
 
-// Retrieve message history.
+// Retrieve all message history.
+// Retained for internal use.
 func (r *ScheduledRepository) GetMessageHistory(
 	ctx context.Context,
 ) ([]models.MessageHistory, error) {
-
-	rows, err := r.DB.QueryContext(
+	return r.getMessageHistory(
 		ctx,
 		`SELECT
-			id,
-			whatsapp_account_id,
-			recipient,
-			template_name,
-			language_code,
-			message_type,
-			delivery_mode,
-			payload,
-			scheduled_message_id,
-			scheduled_at,
-			submitted_at,
-			sent_at,
-			delivered_at,
-			read_at,
-			provider_message_id,
-			status,
-			error_message,
-			created_at,
-			updated_at
-		FROM message_history
-		ORDER BY created_at DESC`,
+			mh.id,
+			mh.whatsapp_account_id,
+			mh.recipient,
+			mh.template_name,
+			mh.language_code,
+			mh.message_type,
+			mh.delivery_mode,
+			mh.payload,
+			mh.scheduled_message_id,
+			mh.scheduled_at,
+			mh.submitted_at,
+			mh.sent_at,
+			mh.delivered_at,
+			mh.read_at,
+			mh.provider_message_id,
+			mh.status,
+			mh.error_message,
+			mh.created_at,
+			mh.updated_at
+		FROM message_history mh
+		ORDER BY mh.created_at DESC`,
 	)
+}
 
+// Retrieve message history belonging to one merchant only.
+func (r *ScheduledRepository) GetMessageHistoryByMerchantID(
+	ctx context.Context,
+	merchantID int64,
+) ([]models.MessageHistory, error) {
+	if merchantID <= 0 {
+		return nil, fmt.Errorf("invalid merchant ID")
+	}
+
+	return r.getMessageHistory(
+		ctx,
+		`SELECT
+			mh.id,
+			mh.whatsapp_account_id,
+			mh.recipient,
+			mh.template_name,
+			mh.language_code,
+			mh.message_type,
+			mh.delivery_mode,
+			mh.payload,
+			mh.scheduled_message_id,
+			mh.scheduled_at,
+			mh.submitted_at,
+			mh.sent_at,
+			mh.delivered_at,
+			mh.read_at,
+			mh.provider_message_id,
+			mh.status,
+			mh.error_message,
+			mh.created_at,
+			mh.updated_at
+		FROM message_history mh
+		INNER JOIN whatsapp_accounts wa
+			ON wa.id = mh.whatsapp_account_id
+		WHERE wa.merchant_id = ?
+		ORDER BY mh.created_at DESC`,
+		merchantID,
+	)
+}
+
+// Shared message history query and scanner.
+func (r *ScheduledRepository) getMessageHistory(
+	ctx context.Context,
+	query string,
+	args ...interface{},
+) ([]models.MessageHistory, error) {
+	rows, err := r.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve message history: %w", err)
 	}
@@ -264,7 +306,6 @@ func (r *ScheduledRepository) GetMessageHistory(
 			&message.CreatedAt,
 			&message.UpdatedAt,
 		)
-
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan message history: %w", err)
 		}

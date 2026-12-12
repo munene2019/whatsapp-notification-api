@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"whatsapp-notification-api/middleware"
 	"whatsapp-notification-api/services"
 	"whatsapp-notification-api/utils"
 )
@@ -32,6 +33,13 @@ func (h *EmbeddedSignupHandler) ConnectWhatsApp(
 		return
 	}
 
+	// Get authenticated merchant from API key.
+	authenticatedMerchantID, ok := middleware.GetAuthenticatedMerchantID(r)
+	if !ok {
+		utils.ErrorResponse(w, http.StatusUnauthorized, "Merchant authentication required")
+		return
+	}
+
 	// Expected URL: /api/merchants/{id}/whatsapp/connect
 	path := strings.TrimPrefix(r.URL.Path, "/api/merchants/")
 	parts := strings.Split(path, "/")
@@ -46,6 +54,17 @@ func (h *EmbeddedSignupHandler) ConnectWhatsApp(
 	merchantID, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil || merchantID <= 0 {
 		utils.ErrorResponse(w, http.StatusBadRequest, "Invalid merchant ID")
+		return
+	}
+
+	// Prevent one merchant from connecting accounts for another merchant.
+	if merchantID != authenticatedMerchantID {
+		utils.ErrorResponse(w, http.StatusForbidden, "You cannot access another merchant's account")
+		return
+	}
+
+	if h.MetaSignupService == nil {
+		utils.ErrorResponse(w, http.StatusInternalServerError, "Embedded Signup service is not configured")
 		return
 	}
 
@@ -68,7 +87,8 @@ func (h *EmbeddedSignupHandler) ConnectWhatsApp(
 		return
 	}
 
-	req.MerchantID = merchantID
+	// Always use the authenticated merchant ID.
+	req.MerchantID = authenticatedMerchantID
 
 	account, err := h.MetaSignupService.ConnectMerchantWhatsApp(
 		r.Context(),

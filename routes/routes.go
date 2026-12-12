@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"whatsapp-notification-api/handlers"
+	"whatsapp-notification-api/middleware"
+	"whatsapp-notification-api/repositories"
 	"whatsapp-notification-api/utils"
 )
 
@@ -12,9 +14,14 @@ func RegisterRoutes(
 	handler *handlers.WhatsAppHandler,
 	merchantHandler *handlers.MerchantHandler,
 	embeddedSignupHandler *handlers.EmbeddedSignupHandler,
+	templateHandler *handlers.WhatsAppTemplateHandler,
+	merchantRepo *repositories.MerchantRepository,
 ) *http.ServeMux {
 
 	mux := http.NewServeMux()
+
+	// API-key authentication middleware.
+	auth := middleware.APIKeyAuth(merchantRepo)
 
 	// Temporary Meta Embedded Signup test page.
 	mux.HandleFunc("/test/embedded-signup", func(w http.ResponseWriter, r *http.Request) {
@@ -26,27 +33,36 @@ func RegisterRoutes(
 		http.ServeFile(w, r, "test/embedded-signup.html")
 	})
 
-	// Immediate messaging endpoints.
-	mux.HandleFunc("/api/whatsapp/send", handler.Send)
-	mux.HandleFunc("/api/whatsapp/bulk", handler.Bulk)
-	mux.HandleFunc("/api/whatsapp/history", handler.GetMessageHistory)
+	// Immediate messaging endpoints - API key required.
+	mux.Handle("/api/whatsapp/send", auth(http.HandlerFunc(handler.Send)))
+	mux.Handle("/api/whatsapp/bulk", auth(http.HandlerFunc(handler.Bulk)))
+	mux.Handle("/api/whatsapp/history", auth(http.HandlerFunc(handler.GetMessageHistory)))
+
+	// Meta webhook - must remain public.
 	mux.HandleFunc("/api/whatsapp/webhook", handler.Webhook)
 
-	// Scheduling endpoints.
-	mux.HandleFunc("/api/whatsapp/schedule", handler.Schedule)
-	mux.HandleFunc("/api/whatsapp/schedule/bulk", handler.ScheduleBulk)
-	mux.HandleFunc("/api/whatsapp/scheduled", handler.GetScheduled)
-	mux.HandleFunc("/api/whatsapp/scheduled/", handler.CancelScheduled)
+	// Scheduling endpoints - API key required.
+	mux.Handle("/api/whatsapp/schedule", auth(http.HandlerFunc(handler.Schedule)))
+	mux.Handle("/api/whatsapp/schedule/bulk", auth(http.HandlerFunc(handler.ScheduleBulk)))
+	mux.Handle("/api/whatsapp/scheduled", auth(http.HandlerFunc(handler.GetScheduled)))
+	mux.Handle("/api/whatsapp/scheduled/", auth(http.HandlerFunc(handler.CancelScheduled)))
 
-	// Merchant management endpoint.
+	// Merchant creation - temporarily public for development onboarding.
 	mux.HandleFunc("/api/merchants", merchantHandler.CreateMerchant)
 
-	// Merchant-specific endpoints.
-	mux.HandleFunc("/api/merchants/", func(w http.ResponseWriter, r *http.Request) {
+	// Merchant-specific endpoints - API key required.
+	mux.Handle("/api/merchants/", auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 
-		// Connect a merchant's WhatsApp account through Meta Embedded Signup.
+		// Connect WhatsApp account through Meta Embedded Signup.
 		if strings.HasSuffix(r.URL.Path, "/whatsapp/connect") {
 			embeddedSignupHandler.ConnectWhatsApp(w, r)
+			return
+		}
+
+		// WhatsApp message template endpoints.
+		if strings.Contains(r.URL.Path, "/whatsapp-accounts/") &&
+			strings.Contains(r.URL.Path, "/templates") {
+			templateHandler.HandleTemplates(w, r)
 			return
 		}
 
@@ -58,7 +74,7 @@ func RegisterRoutes(
 
 		// Get merchant details.
 		merchantHandler.GetMerchant(w, r)
-	})
+	})))
 
 	// Health check.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

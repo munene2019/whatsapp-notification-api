@@ -41,8 +41,9 @@ func main() {
 	scheduledRepository := repositories.NewScheduledRepository(db)
 	merchantRepository := repositories.NewMerchantRepository(db)
 	whatsAppAccountRepository := repositories.NewWhatsAppAccountRepository(db)
+	whatsAppTemplateRepository := repositories.NewWhatsAppTemplateRepository(db)
 
-	// Initialize WhatsApp service with the account repository.
+	// Initialize WhatsApp service.
 	whatsappService := services.NewWhatsAppService(
 		cfg,
 		whatsAppAccountRepository,
@@ -53,6 +54,13 @@ func main() {
 		cfg,
 		merchantRepository,
 		whatsAppAccountRepository,
+	)
+
+	// Initialize Meta WhatsApp template service.
+	metaTemplateService := services.NewMetaTemplateService(
+		cfg,
+		whatsAppAccountRepository,
+		whatsAppTemplateRepository,
 	)
 
 	// Initialize scheduler service.
@@ -82,11 +90,18 @@ func main() {
 		metaSignupService,
 	)
 
-	// Register API routes.
+	// Initialize WhatsApp template handler.
+	templateHandler := handlers.NewWhatsAppTemplateHandler(
+		metaTemplateService,
+	)
+
+	// Register API routes with merchant API-key authentication.
 	router := routes.RegisterRoutes(
 		whatsappHandler,
 		merchantHandler,
 		embeddedSignupHandler,
+		templateHandler,
+		merchantRepository,
 	)
 
 	// Configure HTTP server.

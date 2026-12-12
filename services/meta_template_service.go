@@ -1,0 +1,341 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"whatsapp-notification-api/config"
+	"whatsapp-notification-api/models"
+	"whatsapp-notification-api/repositories"
+	"whatsapp-notification-api/utils"
+)
+
+type MetaTemplateService struct {
+	Config       *config.Config
+	AccountRepo  *repositories.WhatsAppAccountRepository
+	TemplateRepo *repositories.WhatsAppTemplateRepository
+	HTTPClient   *http.Client
+}
+
+type CreateMetaTemplateRequest struct {
+	Name       string          `json:"name"`
+	Language   string          `json:"language"`
+	Category   string          `json:"category"`
+	Components json.RawMessage `json:"components"`
+}
+
+type metaTemplateResponse struct {
+	ID       string `json:"id"`
+	Status   string `json:"status"`
+	Category string `json:"category"`
+}
+
+type metaTemplateListResponse struct {
+	Data []struct {
+		ID             string          `json:"id"`
+		Name           string          `json:"name"`
+		Language       string          `json:"language"`
+		Category       string          `json:"category"`
+		Status         string          `json:"status"`
+		Components     json.RawMessage `json:"components"`
+		RejectedReason string          `json:"rejected_reason"`
+	} `json:"data"`
+}
+
+type metaAPIErrorResponse struct {
+	Error struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func NewMetaTemplateService(
+	cfg *config.Config,
+	accountRepo *repositories.WhatsAppAccountRepository,
+	templateRepo *repositories.WhatsAppTemplateRepository,
+) *MetaTemplateService {
+	return &MetaTemplateService{
+		Config:       cfg,
+		AccountRepo:  accountRepo,
+		TemplateRepo: templateRepo,
+		HTTPClient:   &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (s *MetaTemplateService) getAccountAndToken(
+	ctx context.Context,
+	merchantID int64,
+	accountID int64,
+) (*models.WhatsAppAccount, string, error) {
+
+	account, err := s.AccountRepo.GetWhatsAppAccountByID(ctx, accountID)
+	if err != nil {
+		return nil, "", fmt.Errorf("could not retrieve WhatsApp account: %w", err)
+	}
+
+	if account.MerchantID != merchantID {
+		return nil, "", fmt.Errorf("WhatsApp account does not belong to this merchant")
+	}
+
+	if !strings.EqualFold(account.ConnectionStatus, "connected") {
+		return nil, "", fmt.Errorf("WhatsApp account is not connected")
+	}
+
+	if account.WABAID == "" {
+		return nil, "", fmt.Errorf("WhatsApp account has no WABA ID")
+	}
+
+	if account.AccessTokenEncrypted == "" {
+		return nil, "", fmt.Errorf("WhatsApp account has no stored access token")
+	}
+
+	accessToken, err := utils.DecryptToken(account.AccessTokenEncrypted)
+	if err != nil {
+		return nil, "", fmt.Errorf("could not decrypt WhatsApp access token: %w", err)
+	}
+
+	return account, accessToken, nil
+}
+
+func (s *MetaTemplateService) metaRequest(
+	ctx context.Context,
+	method string,
+	endpoint string,
+	accessToken string,
+	body []byte,
+) ([]byte, error) {
+
+	url := fmt.Sprintf(
+		"https://graph.facebook.com/%s/%s",
+		s.Config.MetaGraphAPIVersion,
+		endpoint,
+	)
+
+	var requestBody io.Reader
+	if body != nil {
+		requestBody = bytes.NewReader(body)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, url, requestBody)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	client := s.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("Meta API request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("could not read Meta API response: %w", err)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var apiError metaAPIErrorResponse
+		if json.Unmarshal(responseBody, &apiError) == nil &&
+			apiError.Error.Message != "" {
+			return nil, fmt.Errorf("Meta API error: %s", apiError.Error.Message)
+		}
+
+		return nil, fmt.Errorf("Meta API returned HTTP status %d", resp.StatusCode)
+	}
+
+	return responseBody, nil
+}
+
+func (s *MetaTemplateService) CreateTemplate(
+	ctx context.Context,
+	merchantID int64,
+	accountID int64,
+	input CreateMetaTemplateRequest,
+) (*models.WhatsAppMessageTemplate, error) {
+
+	if strings.TrimSpace(input.Name) == "" ||
+		strings.TrimSpace(input.Language) == "" ||
+		strings.TrimSpace(input.Category) == "" ||
+		len(input.Components) == 0 {
+		return nil, fmt.Errorf("name, language, category and components are required")
+	}
+
+	if !json.Valid(input.Components) {
+		return nil, fmt.Errorf("components must contain valid JSON")
+	}
+
+	account, accessToken, err := s.getAccountAndToken(ctx, merchantID, accountID)
+	if err != nil {
+		return nil, err
+	}
+
+	payload := map[string]interface{}{
+		"name":       input.Name,
+		"language":   input.Language,
+		"category":   strings.ToUpper(input.Category),
+		"components": input.Components,
+	}
+
+	requestBody, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("could not prepare template request: %w", err)
+	}
+
+	endpoint := account.WABAID + "/message_templates"
+
+	responseBody, err := s.metaRequest(
+		ctx,
+		http.MethodPost,
+		endpoint,
+		accessToken,
+		requestBody,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var metaResponse metaTemplateResponse
+	if err := json.Unmarshal(responseBody, &metaResponse); err != nil {
+		return nil, fmt.Errorf("could not parse Meta template response: %w", err)
+	}
+
+	now := time.Now()
+
+	template := &models.WhatsAppMessageTemplate{
+		WhatsAppAccountID: account.ID,
+		MetaTemplateID:    &metaResponse.ID,
+		Name:              input.Name,
+		Language:          input.Language,
+		Category:          strings.ToUpper(input.Category),
+		Components:        input.Components,
+		Status:            metaResponse.Status,
+		SubmittedAt:       &now,
+		StatusUpdatedAt:   &now,
+	}
+
+	if template.Status == "" {
+		template.Status = "PENDING"
+	}
+
+	// Create returns two values, so ignore the first and capture the error.
+	if _, err := s.TemplateRepo.Create(ctx, template); err != nil {
+		return nil, fmt.Errorf(
+			"template was submitted to Meta but could not be saved locally: %w",
+			err,
+		)
+	}
+
+	return template, nil
+}
+
+func (s *MetaTemplateService) SyncTemplates(
+	ctx context.Context,
+	merchantID int64,
+	accountID int64,
+) (int, error) {
+
+	account, accessToken, err := s.getAccountAndToken(ctx, merchantID, accountID)
+	if err != nil {
+		return 0, err
+	}
+
+	endpoint := account.WABAID +
+		"/message_templates?fields=id,name,status,category,language,components,rejected_reason&limit=1000"
+
+	responseBody, err := s.metaRequest(
+		ctx,
+		http.MethodGet,
+		endpoint,
+		accessToken,
+		nil,
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	var metaResponse metaTemplateListResponse
+	if err := json.Unmarshal(responseBody, &metaResponse); err != nil {
+		return 0, fmt.Errorf("could not parse Meta templates response: %w", err)
+	}
+
+	syncedCount := 0
+
+	for _, item := range metaResponse.Data {
+		if item.ID == "" || item.Name == "" || item.Language == "" {
+			continue
+		}
+
+		metaTemplateID := item.ID
+
+		template := &models.WhatsAppMessageTemplate{
+			WhatsAppAccountID: account.ID,
+			MetaTemplateID:    &metaTemplateID,
+			Name:              item.Name,
+			Language:          item.Language,
+			Category:          item.Category,
+			Components:        item.Components,
+			Status:            item.Status,
+			LastSyncedAt:      timePointer(time.Now()),
+		}
+
+		if item.RejectedReason != "" {
+			template.RejectionReason = &item.RejectedReason
+		}
+
+		if err := s.TemplateRepo.SaveSyncedTemplate(ctx, template); err != nil {
+			return syncedCount, fmt.Errorf(
+				"could not save synchronized template %s: %w",
+				item.Name,
+				err,
+			)
+		}
+
+		syncedCount++
+	}
+
+	return syncedCount, nil
+}
+
+func (s *MetaTemplateService) ListTemplates(
+	ctx context.Context,
+	merchantID int64,
+	accountID int64,
+) ([]models.WhatsAppMessageTemplate, error) {
+
+	_, _, err := s.getAccountAndToken(ctx, merchantID, accountID)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.TemplateRepo.GetByAccountID(ctx, merchantID, accountID)
+}
+
+func (s *MetaTemplateService) ListApprovedTemplates(
+	ctx context.Context,
+	merchantID int64,
+	accountID int64,
+) ([]models.WhatsAppMessageTemplate, error) {
+
+	_, _, err := s.getAccountAndToken(ctx, merchantID, accountID)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.TemplateRepo.GetApprovedByAccountID(ctx, merchantID, accountID)
+}
+
+func timePointer(value time.Time) *time.Time {
+	return &value
+}
