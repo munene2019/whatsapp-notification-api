@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -59,9 +58,11 @@ type MetaDebugTokenResponse struct {
 
 type MetaAPIError struct {
 	Error struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-		Code    int    `json:"code"`
+		Message      string `json:"message"`
+		Type         string `json:"type"`
+		Code         int    `json:"code"`
+		ErrorSubcode int    `json:"error_subcode"`
+		FBTraceID    string `json:"fbtrace_id"`
 	} `json:"error"`
 }
 
@@ -85,7 +86,6 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 	req MetaSignupRequest,
 ) (*models.WhatsAppAccount, error) {
 
-	// Validate the request.
 	if req.MerchantID <= 0 {
 		return nil, fmt.Errorf("valid merchant ID is required")
 	}
@@ -99,9 +99,6 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 		return nil, fmt.Errorf("Meta authorization code is required")
 	}
 
-	// WABA ID and phone number ID are optional here. If the browser
-	// did not receive them, they are looked up from the token below.
-
 	if s.Config.MetaAppID == "" || s.Config.MetaAppSecret == "" {
 		return nil, fmt.Errorf("Meta app ID or app secret is missing")
 	}
@@ -110,7 +107,6 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 		return nil, fmt.Errorf("Meta Graph API version is missing")
 	}
 
-	// Confirm that the merchant exists and is active.
 	merchant, err := s.MerchantRepo.GetMerchantByID(ctx, req.MerchantID)
 	if err != nil {
 		return nil, fmt.Errorf("merchant validation failed: %w", err)
@@ -120,20 +116,21 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 		return nil, fmt.Errorf("merchant account is not active")
 	}
 
-	// Exchange the authorization code for an access token.
 	tokenResponse, err := s.exchangeAuthorizationCode(ctx, req.Code)
 	if err != nil {
 		return nil, err
 	}
 
 	if req.WABAID == "" {
-		req.WABAID, err = s.findSharedWABA(ctx, tokenResponse.AccessToken)
+		req.WABAID, err = s.findSharedWABA(
+			ctx,
+			tokenResponse.AccessToken,
+		)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// Find the phone number, or verify the supplied one belongs to the WABA.
 	phoneDetails, err := s.findPhoneNumber(
 		ctx,
 		tokenResponse.AccessToken,
@@ -146,7 +143,6 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 
 	req.PhoneNumberID = phoneDetails.ID
 
-	// Subscribe the application to the merchant's WABA webhooks.
 	if err := s.subscribeAppToWABA(
 		ctx,
 		tokenResponse.AccessToken,
@@ -155,10 +151,12 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 		return nil, err
 	}
 
-	// Encrypt the access token before saving it.
 	encryptedToken, err := utils.EncryptToken(tokenResponse.AccessToken)
 	if err != nil {
-		return nil, fmt.Errorf("failed to encrypt Meta access token: %w", err)
+		return nil, fmt.Errorf(
+			"failed to encrypt Meta access token: %w",
+			err,
+		)
 	}
 
 	var expiresAt *time.Time
@@ -185,14 +183,15 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 		ConnectedAt:          &now,
 	}
 
-	// Create a new account or reconnect an existing account
-	// belonging to the same merchant.
 	accountID, err := s.AccountRepo.CreateOrReconnectWhatsAppAccount(
 		ctx,
 		account,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to save merchant WhatsApp account: %w", err)
+		return nil, fmt.Errorf(
+			"failed to save merchant WhatsApp account: %w",
+			err,
+		)
 	}
 
 	account.ID = accountID
@@ -200,9 +199,12 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 	return account, nil
 }
 
-// do sends a request. It strips the URL from transport errors, because
-// the URL can contain the app secret or an access token.
-func (s *MetaSignupService) do(req *http.Request) (*http.Response, error) {
+// do sends a request. It strips the URL from transport errors,
+// because the URL can contain the app secret or an access token.
+func (s *MetaSignupService) do(
+	req *http.Request,
+) (*http.Response, error) {
+
 	resp, err := s.HTTPClient.Do(req)
 
 	var urlErr *url.Error
@@ -213,6 +215,8 @@ func (s *MetaSignupService) do(req *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
+// exchangeAuthorizationCode exchanges the authorization code
+// received from Meta for an access token.
 func (s *MetaSignupService) exchangeAuthorizationCode(
 	ctx context.Context,
 	code string,
@@ -228,9 +232,6 @@ func (s *MetaSignupService) exchangeAuthorizationCode(
 	params.Set("client_secret", s.Config.MetaAppSecret)
 	params.Set("code", code)
 
-	// Codes from the JavaScript SDK popup need an empty redirect_uri.
-	params.Set("redirect_uri", "")
-
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodGet,
@@ -238,12 +239,18 @@ func (s *MetaSignupService) exchangeAuthorizationCode(
 		nil,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create Meta token request")
+		return nil, fmt.Errorf(
+			"failed to create Meta token request: %w",
+			err,
+		)
 	}
 
 	resp, err := s.do(req)
 	if err != nil {
-		return nil, fmt.Errorf("Meta token exchange failed: %w", err)
+		return nil, fmt.Errorf(
+			"Meta token exchange failed: %w",
+			err,
+		)
 	}
 	defer resp.Body.Close()
 
@@ -254,7 +261,10 @@ func (s *MetaSignupService) exchangeAuthorizationCode(
 	var tokenResponse MetaTokenResponse
 
 	if err := json.NewDecoder(resp.Body).Decode(&tokenResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode Meta token response: %w", err)
+		return nil, fmt.Errorf(
+			"failed to decode Meta token response: %w",
+			err,
+		)
 	}
 
 	if tokenResponse.AccessToken == "" {
@@ -264,8 +274,8 @@ func (s *MetaSignupService) exchangeAuthorizationCode(
 	return &tokenResponse, nil
 }
 
-// findSharedWABA reads which WhatsApp Business Account the token was
-// granted access to.
+// findSharedWABA reads which WhatsApp Business Account
+// the token was granted access to.
 func (s *MetaSignupService) findSharedWABA(
 	ctx context.Context,
 	accessToken string,
@@ -286,10 +296,11 @@ func (s *MetaSignupService) findSharedWABA(
 		nil,
 	)
 	if err != nil {
-		return "", fmt.Errorf("failed to create token inspection request")
+		return "", fmt.Errorf(
+			"failed to create token inspection request",
+		)
 	}
 
-	// debug_token is authorized with the app access token.
 	req.Header.Set(
 		"Authorization",
 		"Bearer "+s.Config.MetaAppID+"|"+s.Config.MetaAppSecret,
@@ -297,7 +308,10 @@ func (s *MetaSignupService) findSharedWABA(
 
 	resp, err := s.do(req)
 	if err != nil {
-		return "", fmt.Errorf("failed to inspect Meta token: %w", err)
+		return "", fmt.Errorf(
+			"failed to inspect Meta token: %w",
+			err,
+		)
 	}
 	defer resp.Body.Close()
 
@@ -308,7 +322,10 @@ func (s *MetaSignupService) findSharedWABA(
 	var debug MetaDebugTokenResponse
 
 	if err := json.NewDecoder(resp.Body).Decode(&debug); err != nil {
-		return "", fmt.Errorf("failed to decode token inspection response: %w", err)
+		return "", fmt.Errorf(
+			"failed to decode token inspection response: %w",
+			err,
+		)
 	}
 
 	var wabaIDs []string
@@ -333,8 +350,8 @@ func (s *MetaSignupService) findSharedWABA(
 	return wabaIDs[0], nil
 }
 
-// findPhoneNumber returns the requested number from the WABA. If no ID
-// is given, the WABA must have exactly one number.
+// findPhoneNumber returns the requested number from the WABA.
+// If no ID is given, the WABA must have exactly one number.
 func (s *MetaSignupService) findPhoneNumber(
 	ctx context.Context,
 	accessToken string,
@@ -359,14 +376,20 @@ func (s *MetaSignupService) findPhoneNumber(
 		nil,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create WABA phone number request: %w", err)
+		return nil, fmt.Errorf(
+			"failed to create WABA phone number request: %w",
+			err,
+		)
 	}
 
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
 	resp, err := s.do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to retrieve WABA phone numbers: %w", err)
+		return nil, fmt.Errorf(
+			"failed to retrieve WABA phone numbers: %w",
+			err,
+		)
 	}
 	defer resp.Body.Close()
 
@@ -377,7 +400,10 @@ func (s *MetaSignupService) findPhoneNumber(
 	var phoneNumbers MetaPhoneNumbersResponse
 
 	if err := json.NewDecoder(resp.Body).Decode(&phoneNumbers); err != nil {
-		return nil, fmt.Errorf("failed to decode WABA phone numbers: %w", err)
+		return nil, fmt.Errorf(
+			"failed to decode WABA phone numbers: %w",
+			err,
+		)
 	}
 
 	if phoneNumberID == "" {
@@ -424,14 +450,20 @@ func (s *MetaSignupService) subscribeAppToWABA(
 		nil,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create WABA subscription request: %w", err)
+		return fmt.Errorf(
+			"failed to create WABA subscription request: %w",
+			err,
+		)
 	}
 
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
 	resp, err := s.do(req)
 	if err != nil {
-		return fmt.Errorf("failed to subscribe app to WABA: %w", err)
+		return fmt.Errorf(
+			"failed to subscribe app to WABA: %w",
+			err,
+		)
 	}
 	defer resp.Body.Close()
 
@@ -444,7 +476,10 @@ func (s *MetaSignupService) subscribeAppToWABA(
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return fmt.Errorf("failed to decode WABA subscription response: %w", err)
+		return fmt.Errorf(
+			"failed to decode WABA subscription response: %w",
+			err,
+		)
 	}
 
 	if !result.Success {
@@ -460,13 +495,18 @@ func readMetaAPIError(resp *http.Response) error {
 	if err := json.NewDecoder(resp.Body).Decode(&apiError); err == nil {
 		if apiError.Error.Message != "" {
 			return fmt.Errorf(
-				"Meta API error (HTTP %d, code %s): %s",
+				"Meta API error (HTTP %d, code %d, subcode %d, trace %s): %s",
 				resp.StatusCode,
-				strconv.Itoa(apiError.Error.Code),
+				apiError.Error.Code,
+				apiError.Error.ErrorSubcode,
+				apiError.Error.FBTraceID,
 				apiError.Error.Message,
 			)
 		}
 	}
 
-	return fmt.Errorf("Meta API returned HTTP status %d", resp.StatusCode)
+	return fmt.Errorf(
+		"Meta API returned HTTP status %d",
+		resp.StatusCode,
+	)
 }
