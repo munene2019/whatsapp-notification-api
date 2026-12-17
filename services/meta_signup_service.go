@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -86,6 +88,8 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 	req MetaSignupRequest,
 ) (*models.WhatsAppAccount, error) {
 
+	log.Println("========== WHATSAPP EMBEDDED SIGNUP STARTED ==========")
+
 	if req.MerchantID <= 0 {
 		return nil, fmt.Errorf("valid merchant ID is required")
 	}
@@ -107,29 +111,59 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 		return nil, fmt.Errorf("Meta Graph API version is missing")
 	}
 
+	log.Println("Merchant ID:", req.MerchantID)
+	log.Println("WABA ID received:", req.WABAID)
+	log.Println("Phone number ID received:", req.PhoneNumberID)
+	log.Println("Meta business ID received:", req.MetaBusinessID)
+	log.Println("Authorization code received:", req.Code != "")
+
 	merchant, err := s.MerchantRepo.GetMerchantByID(ctx, req.MerchantID)
 	if err != nil {
+		log.Println("MERCHANT VALIDATION FAILED:", err)
 		return nil, fmt.Errorf("merchant validation failed: %w", err)
 	}
 
 	if merchant.Status != "active" {
+		log.Println("MERCHANT IS NOT ACTIVE")
 		return nil, fmt.Errorf("merchant account is not active")
 	}
 
+	log.Println("MERCHANT VALIDATION SUCCESSFUL")
+
+	// STEP 1: Exchange authorization code for Meta access token.
+	log.Println("STEP 1: EXCHANGING META AUTHORIZATION CODE")
+
 	tokenResponse, err := s.exchangeAuthorizationCode(ctx, req.Code)
 	if err != nil {
+		log.Println("STEP 1 FAILED:", err)
 		return nil, err
 	}
 
+	log.Println("STEP 1 SUCCESSFUL: META ACCESS TOKEN RECEIVED")
+	log.Println("Token expiry seconds:", tokenResponse.ExpiresIn)
+
+	// STEP 2: Find WABA if the frontend did not provide one.
 	if req.WABAID == "" {
+		log.Println("STEP 2: FINDING SHARED WABA")
+
 		req.WABAID, err = s.findSharedWABA(
 			ctx,
 			tokenResponse.AccessToken,
 		)
 		if err != nil {
+			log.Println("STEP 2 FAILED:", err)
 			return nil, err
 		}
+
+		log.Println("WABA FOUND:", req.WABAID)
+	} else {
+		log.Println("STEP 2 SKIPPED: WABA ID PROVIDED BY FRONTEND")
 	}
+
+	// STEP 3: Validate the requested phone number against the WABA.
+	log.Println("STEP 3: LOOKING UP WABA PHONE NUMBER")
+	log.Println("WABA ID:", req.WABAID)
+	log.Println("Requested phone number ID:", req.PhoneNumberID)
 
 	phoneDetails, err := s.findPhoneNumber(
 		ctx,
@@ -138,26 +172,45 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 		req.PhoneNumberID,
 	)
 	if err != nil {
+		log.Println("STEP 3 FAILED: PHONE NUMBER LOOKUP:", err)
 		return nil, err
 	}
 
 	req.PhoneNumberID = phoneDetails.ID
+
+	log.Println("STEP 3 SUCCESSFUL")
+	log.Println("Verified phone number ID:", phoneDetails.ID)
+	log.Println("Display phone number:", phoneDetails.DisplayPhoneNumber)
+	log.Println("Verified name:", phoneDetails.VerifiedName)
+
+	// STEP 4: Subscribe the app to the WABA.
+	log.Println("STEP 4: SUBSCRIBING APP TO WABA")
+	log.Println("WABA ID:", req.WABAID)
 
 	if err := s.subscribeAppToWABA(
 		ctx,
 		tokenResponse.AccessToken,
 		req.WABAID,
 	); err != nil {
+		log.Println("STEP 4 FAILED: WABA SUBSCRIPTION:", err)
 		return nil, err
 	}
 
+	log.Println("STEP 4 SUCCESSFUL: APP SUBSCRIBED TO WABA")
+
+	// STEP 5: Encrypt the access token before database storage.
+	log.Println("STEP 5: ENCRYPTING META ACCESS TOKEN")
+
 	encryptedToken, err := utils.EncryptToken(tokenResponse.AccessToken)
 	if err != nil {
+		log.Println("STEP 5 FAILED: TOKEN ENCRYPTION:", err)
 		return nil, fmt.Errorf(
 			"failed to encrypt Meta access token: %w",
 			err,
 		)
 	}
+
+	log.Println("STEP 5 SUCCESSFUL: ACCESS TOKEN ENCRYPTED")
 
 	var expiresAt *time.Time
 
@@ -183,11 +236,20 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 		ConnectedAt:          &now,
 	}
 
+	// STEP 6: Save the connected WhatsApp account.
+	log.Println("STEP 6: SAVING WHATSAPP ACCOUNT TO DATABASE")
+	log.Println("Merchant ID:", account.MerchantID)
+	log.Println("WABA ID:", account.WABAID)
+	log.Println("Phone number ID:", account.PhoneNumberID)
+	log.Println("Meta business ID:", account.MetaBusinessID)
+	log.Println("Connection status:", account.ConnectionStatus)
+
 	accountID, err := s.AccountRepo.CreateOrReconnectWhatsAppAccount(
 		ctx,
 		account,
 	)
 	if err != nil {
+		log.Println("STEP 6 FAILED: DATABASE SAVE:", err)
 		return nil, fmt.Errorf(
 			"failed to save merchant WhatsApp account: %w",
 			err,
@@ -196,11 +258,19 @@ func (s *MetaSignupService) ConnectMerchantWhatsApp(
 
 	account.ID = accountID
 
+	log.Println("STEP 6 SUCCESSFUL: WHATSAPP ACCOUNT SAVED")
+	log.Println("SAVED ACCOUNT ID:", accountID)
+	log.Println("SAVED MERCHANT ID:", account.MerchantID)
+	log.Println("SAVED WABA ID:", account.WABAID)
+	log.Println("SAVED PHONE NUMBER ID:", account.PhoneNumberID)
+
+	log.Println("========== WHATSAPP EMBEDDED SIGNUP COMPLETED ==========")
+
 	return account, nil
 }
 
 // do sends a request. It strips the URL from transport errors,
-// because the URL can contain the app secret or an access token.
+// because the URL can contain credentials or an access token.
 func (s *MetaSignupService) do(
 	req *http.Request,
 ) (*http.Response, error) {
@@ -222,6 +292,8 @@ func (s *MetaSignupService) exchangeAuthorizationCode(
 	code string,
 ) (*MetaTokenResponse, error) {
 
+	log.Println("========== META TOKEN EXCHANGE STARTED ==========")
+
 	endpoint := fmt.Sprintf(
 		"https://graph.facebook.com/%s/oauth/access_token",
 		s.Config.MetaGraphAPIVersion,
@@ -232,6 +304,19 @@ func (s *MetaSignupService) exchangeAuthorizationCode(
 	params.Set("client_secret", s.Config.MetaAppSecret)
 	params.Set("code", code)
 
+	// Keep empty: this is the configuration that succeeded
+	// with the current Facebook JavaScript SDK code exchange.
+	params.Set("redirect_uri", "")
+
+	log.Println("META TOKEN EXCHANGE REQUEST")
+	log.Println("Endpoint:", endpoint)
+	log.Println("App ID configured:", s.Config.MetaAppID != "")
+	log.Println("App Secret configured:", s.Config.MetaAppSecret != "")
+	log.Println("Authorization code received:", code != "")
+	log.Println("Authorization code length:", len(code))
+	log.Println("Redirect URI included:", params.Has("redirect_uri"))
+	log.Println("Actual Meta App ID:", s.Config.MetaAppID)
+
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodGet,
@@ -239,14 +324,18 @@ func (s *MetaSignupService) exchangeAuthorizationCode(
 		nil,
 	)
 	if err != nil {
+		log.Println("FAILED TO CREATE META REQUEST:", err)
 		return nil, fmt.Errorf(
 			"failed to create Meta token request: %w",
 			err,
 		)
 	}
 
+	log.Println("Sending authorization code to Meta...")
+
 	resp, err := s.do(req)
 	if err != nil {
+		log.Println("META HTTP REQUEST FAILED:", err)
 		return nil, fmt.Errorf(
 			"Meta token exchange failed: %w",
 			err,
@@ -254,13 +343,34 @@ func (s *MetaSignupService) exchangeAuthorizationCode(
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, readMetaAPIError(resp)
+	log.Println("META HTTP STATUS:", resp.StatusCode)
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.Println("FAILED TO READ META RESPONSE:", err)
+		return nil, fmt.Errorf(
+			"failed to read Meta token response: %w",
+			err,
+		)
+	}
+
+	// Never log the full response body: successful responses contain
+	// the actual access token.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Println("META TOKEN EXCHANGE FAILED")
+
+		return nil, readMetaAPIError(
+			&http.Response{
+				StatusCode: resp.StatusCode,
+				Body:       io.NopCloser(strings.NewReader(string(body))),
+			},
+		)
 	}
 
 	var tokenResponse MetaTokenResponse
 
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResponse); err != nil {
+	if err := json.Unmarshal(body, &tokenResponse); err != nil {
+		log.Println("FAILED TO DECODE META TOKEN RESPONSE:", err)
 		return nil, fmt.Errorf(
 			"failed to decode Meta token response: %w",
 			err,
@@ -268,8 +378,15 @@ func (s *MetaSignupService) exchangeAuthorizationCode(
 	}
 
 	if tokenResponse.AccessToken == "" {
+		log.Println("META RETURNED AN EMPTY ACCESS TOKEN")
 		return nil, fmt.Errorf("Meta returned an empty access token")
 	}
+
+	log.Println("META TOKEN EXCHANGE SUCCESSFUL")
+	log.Println("Access token received:", true)
+	log.Println("Token type:", tokenResponse.TokenType)
+	log.Println("Token expiry seconds:", tokenResponse.ExpiresIn)
+	log.Println("========== META TOKEN EXCHANGE COMPLETED ==========")
 
 	return &tokenResponse, nil
 }

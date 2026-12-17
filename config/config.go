@@ -36,7 +36,9 @@ type Config struct {
 }
 
 func LoadConfig() *Config {
-	_ = godotenv.Load()
+	if err := godotenv.Load(); err != nil {
+		fmt.Println("WARNING: .env file was not loaded:", err)
+	}
 
 	cfg := &Config{
 		Port:               getEnv("PORT", "8080"),
@@ -58,6 +60,13 @@ func LoadConfig() *Config {
 		DBPassword: os.Getenv("DB_PASSWORD"),
 		DBName:     getEnv("DB_NAME", "whatsapp_notifications"),
 	}
+
+	// Safe Meta configuration diagnostics.
+	// Never print the actual App Secret.
+	fmt.Println("META APP ID loaded:", cfg.MetaAppID)
+	fmt.Println("META APP SECRET loaded:", cfg.MetaAppSecret != "")
+	fmt.Println("META APP SECRET length:", len(cfg.MetaAppSecret))
+	fmt.Println("META GRAPH API VERSION:", cfg.MetaGraphAPIVersion)
 
 	return cfg
 }
