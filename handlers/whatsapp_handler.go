@@ -970,6 +970,34 @@ func (h *WhatsAppHandler) receiveWebhook(w http.ResponseWriter, r *http.Request)
 					status.RecipientID,
 					status.Status,
 				)
+				// Record Meta pricing information for delivered messages.
+				if (status.Status == "delivered" || status.Status == "read") &&
+					status.Pricing != nil &&
+					status.Pricing.Billable != nil {
+
+					usageErr := h.Repository.RecordMessageUsage(
+						r.Context(),
+						status.ID,
+						status.RecipientID,
+						eventTime,
+						status.Pricing,
+					)
+
+					if usageErr != nil {
+						log.Printf(
+							"BILLING USAGE RECORD FAILED | Message ID: %s | Error: %v",
+							status.ID,
+							usageErr,
+						)
+					} else {
+						log.Printf(
+							"BILLING USAGE RECORDED | Message ID: %s | Billable: %t | Category: %s",
+							status.ID,
+							*status.Pricing.Billable,
+							status.Pricing.Category,
+						)
+					}
+				}
 			}
 		}
 	}

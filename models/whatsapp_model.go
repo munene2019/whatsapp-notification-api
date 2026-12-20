@@ -196,6 +196,8 @@ type WhatsAppWebhookStatus struct {
 	Timestamp   string `json:"timestamp"`
 	RecipientID string `json:"recipient_id"`
 
+	Pricing *WhatsAppWebhookPricing `json:"pricing,omitempty"`
+
 	Errors []struct {
 		Code    int    `json:"code"`
 		Title   string `json:"title"`
@@ -203,6 +205,13 @@ type WhatsAppWebhookStatus struct {
 	} `json:"errors,omitempty"`
 }
 
+type WhatsAppWebhookPricing struct {
+	Billable     *bool  `json:"billable"`
+	PricingModel string `json:"pricing_model"`
+	Category     string `json:"category"`
+	Type         string `json:"type"`
+	Subtype      string `json:"subtype,omitempty"`
+}
 type WebhookVerificationResponse struct {
 	Mode        string `json:"hub.mode"`
 	VerifyToken string `json:"hub.verify_token"`

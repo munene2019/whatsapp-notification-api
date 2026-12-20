@@ -19,12 +19,12 @@ func NewWhatsAppTemplateRepository(db *sql.DB) *WhatsAppTemplateRepository {
 	}
 }
 
-// Create saves a newly submitted template.
+// Create saves a newly submitted template. If the same account/name/language
+// already exists, it updates that record instead of failing on the unique key.
 func (r *WhatsAppTemplateRepository) Create(
 	ctx context.Context,
 	template *models.WhatsAppMessageTemplate,
 ) (int64, error) {
-
 	if template == nil {
 		return 0, fmt.Errorf("template is required")
 	}
@@ -56,18 +56,28 @@ func (r *WhatsAppTemplateRepository) Create(
 	result, err := r.DB.ExecContext(
 		ctx,
 		`INSERT INTO whatsapp_message_templates (
-			whatsapp_account_id,
-			meta_template_id,
-			name,
-			language,
-			category,
-			components,
-			status,
-			rejection_reason,
-			submitted_at,
-			status_updated_at,
-			last_synced_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            whatsapp_account_id,
+            meta_template_id,
+            name,
+            language,
+            category,
+            components,
+            status,
+            rejection_reason,
+            submitted_at,
+            status_updated_at,
+            last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+            id = LAST_INSERT_ID(id),
+            meta_template_id = VALUES(meta_template_id),
+            category = VALUES(category),
+            components = VALUES(components),
+            status = VALUES(status),
+            rejection_reason = VALUES(rejection_reason),
+            submitted_at = VALUES(submitted_at),
+            status_updated_at = VALUES(status_updated_at),
+            last_synced_at = VALUES(last_synced_at)`,
 		template.WhatsAppAccountID,
 		template.MetaTemplateID,
 		template.Name,
@@ -80,9 +90,8 @@ func (r *WhatsAppTemplateRepository) Create(
 		template.StatusUpdatedAt,
 		template.LastSyncedAt,
 	)
-
 	if err != nil {
-		return 0, fmt.Errorf("failed to create WhatsApp template: %w", err)
+		return 0, fmt.Errorf("failed to save WhatsApp template: %w", err)
 	}
 
 	id, err := result.LastInsertId()
@@ -111,25 +120,25 @@ func (r *WhatsAppTemplateRepository) GetByID(
 	err := r.DB.QueryRowContext(
 		ctx,
 		`SELECT
-			t.id,
-			t.whatsapp_account_id,
-			t.meta_template_id,
-			t.name,
-			t.language,
-			t.category,
-			t.components,
-			t.status,
-			t.rejection_reason,
-			t.submitted_at,
-			t.status_updated_at,
-			t.last_synced_at,
-			t.created_at,
-			t.updated_at
-		FROM whatsapp_message_templates t
-		INNER JOIN whatsapp_accounts a
-			ON a.id = t.whatsapp_account_id
-		WHERE t.id = ?
-			AND a.merchant_id = ?`,
+          t.id,
+          t.whatsapp_account_id,
+          t.meta_template_id,
+          t.name,
+          t.language,
+          t.category,
+          t.components,
+          t.status,
+          t.rejection_reason,
+          t.submitted_at,
+          t.status_updated_at,
+          t.last_synced_at,
+          t.created_at,
+          t.updated_at
+       FROM whatsapp_message_templates t
+       INNER JOIN whatsapp_accounts a
+          ON a.id = t.whatsapp_account_id
+       WHERE t.id = ?
+          AND a.merchant_id = ?`,
 		templateID,
 		merchantID,
 	).Scan(
@@ -218,25 +227,25 @@ func (r *WhatsAppTemplateRepository) getTemplates(
 ) ([]models.WhatsAppMessageTemplate, error) {
 
 	query := `SELECT
-		t.id,
-		t.whatsapp_account_id,
-		t.meta_template_id,
-		t.name,
-		t.language,
-		t.category,
-		t.components,
-		t.status,
-		t.rejection_reason,
-		t.submitted_at,
-		t.status_updated_at,
-		t.last_synced_at,
-		t.created_at,
-		t.updated_at
-	FROM whatsapp_message_templates t
-	INNER JOIN whatsapp_accounts a
-		ON a.id = t.whatsapp_account_id
-	WHERE a.merchant_id = ?
-		AND t.whatsapp_account_id = ?`
+       t.id,
+       t.whatsapp_account_id,
+       t.meta_template_id,
+       t.name,
+       t.language,
+       t.category,
+       t.components,
+       t.status,
+       t.rejection_reason,
+       t.submitted_at,
+       t.status_updated_at,
+       t.last_synced_at,
+       t.created_at,
+       t.updated_at
+    FROM whatsapp_message_templates t
+    INNER JOIN whatsapp_accounts a
+       ON a.id = t.whatsapp_account_id
+    WHERE a.merchant_id = ?
+       AND t.whatsapp_account_id = ?`
 
 	args := []interface{}{merchantID, accountID}
 
@@ -338,26 +347,26 @@ func (r *WhatsAppTemplateRepository) SaveSyncedTemplate(
 	_, err := r.DB.ExecContext(
 		ctx,
 		`INSERT INTO whatsapp_message_templates (
-			whatsapp_account_id,
-			meta_template_id,
-			name,
-			language,
-			category,
-			components,
-			status,
-			rejection_reason,
-			submitted_at,
-			status_updated_at,
-			last_synced_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON DUPLICATE KEY UPDATE
-			meta_template_id = VALUES(meta_template_id),
-			category = VALUES(category),
-			components = VALUES(components),
-			status = VALUES(status),
-			rejection_reason = VALUES(rejection_reason),
-			status_updated_at = VALUES(status_updated_at),
-			last_synced_at = VALUES(last_synced_at)`,
+          whatsapp_account_id,
+          meta_template_id,
+          name,
+          language,
+          category,
+          components,
+          status,
+          rejection_reason,
+          submitted_at,
+          status_updated_at,
+          last_synced_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+          meta_template_id = VALUES(meta_template_id),
+          category = VALUES(category),
+          components = VALUES(components),
+          status = VALUES(status),
+          rejection_reason = VALUES(rejection_reason),
+          status_updated_at = VALUES(status_updated_at),
+          last_synced_at = VALUES(last_synced_at)`,
 		template.WhatsAppAccountID,
 		template.MetaTemplateID,
 		template.Name,
@@ -402,11 +411,11 @@ func (r *WhatsAppTemplateRepository) UpdateStatus(
 	result, err := r.DB.ExecContext(
 		ctx,
 		`UPDATE whatsapp_message_templates
-		SET status = ?,
-			rejection_reason = ?,
-			status_updated_at = CURRENT_TIMESTAMP(6)
-		WHERE whatsapp_account_id = ?
-			AND meta_template_id = ?`,
+       SET status = ?,
+          rejection_reason = ?,
+          status_updated_at = CURRENT_TIMESTAMP(6)
+       WHERE whatsapp_account_id = ?
+          AND meta_template_id = ?`,
 		status,
 		rejectionReason,
 		accountID,
@@ -428,11 +437,11 @@ func (r *WhatsAppTemplateRepository) UpdateStatus(
 		err := r.DB.QueryRowContext(
 			ctx,
 			`SELECT EXISTS(
-				SELECT 1
-				FROM whatsapp_message_templates
-				WHERE whatsapp_account_id = ?
-					AND meta_template_id = ?
-			)`,
+             SELECT 1
+             FROM whatsapp_message_templates
+             WHERE whatsapp_account_id = ?
+                AND meta_template_id = ?
+          )`,
 			accountID,
 			metaTemplateID,
 		).Scan(&exists)

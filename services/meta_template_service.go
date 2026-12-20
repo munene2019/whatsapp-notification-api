@@ -51,7 +51,16 @@ type metaTemplateListResponse struct {
 
 type metaAPIErrorResponse struct {
 	Error struct {
-		Message string `json:"message"`
+		Message        string `json:"message"`
+		Type           string `json:"type"`
+		Code           int    `json:"code"`
+		ErrorSubcode   int    `json:"error_subcode"`
+		ErrorUserTitle string `json:"error_user_title"`
+		ErrorUserMsg   string `json:"error_user_msg"`
+		FBTraceID      string `json:"fbtrace_id"`
+		ErrorData      struct {
+			Details string `json:"details"`
+		} `json:"error_data"`
 	} `json:"error"`
 }
 
@@ -151,10 +160,30 @@ func (s *MetaTemplateService) metaRequest(
 
 		if json.Unmarshal(responseBody, &apiError) == nil &&
 			apiError.Error.Message != "" {
-			return nil, fmt.Errorf("Meta API error: %s", apiError.Error.Message)
+
+			// Include Meta's diagnostic fields so the caller can identify
+			// which template parameter Meta rejected. Never include the
+			// request headers or access token in this error.
+			return nil, fmt.Errorf(
+				"Meta API returned HTTP %d: message=%q, type=%q, code=%d, error_subcode=%d, details=%q, user_title=%q, user_message=%q, fbtrace_id=%q",
+				resp.StatusCode,
+				apiError.Error.Message,
+				apiError.Error.Type,
+				apiError.Error.Code,
+				apiError.Error.ErrorSubcode,
+				apiError.Error.ErrorData.Details,
+				apiError.Error.ErrorUserTitle,
+				apiError.Error.ErrorUserMsg,
+				apiError.Error.FBTraceID,
+			)
 		}
 
-		return nil, fmt.Errorf("Meta API returned HTTP status %d", resp.StatusCode)
+		// Preserve an unrecognized Meta error body for diagnosis.
+		return nil, fmt.Errorf(
+			"Meta API returned HTTP %d with an unrecognized error response: %s",
+			resp.StatusCode,
+			strings.TrimSpace(string(responseBody)),
+		)
 	}
 
 	return responseBody, nil
