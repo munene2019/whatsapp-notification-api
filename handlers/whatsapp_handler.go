@@ -1,3 +1,4 @@
+// handlers/whatsapp_handler.go
 package handlers
 
 import (
@@ -25,6 +26,9 @@ type WhatsAppHandler struct {
 	Service            *services.WhatsAppService
 	Repository         *repositories.ScheduledRepository
 	IncomingRepository *repositories.IncomingMessageRepository
+	WalletRepository   *repositories.WalletRepository
+	PricingRepository  *repositories.PricingRepository
+	TemplateRepository *repositories.WhatsAppTemplateRepository
 	Config             *config.Config
 }
 
@@ -40,9 +44,12 @@ func NewWhatsAppHandler(
 	}
 
 	if repository != nil && repository.DB != nil {
-		handler.IncomingRepository = repositories.NewIncomingMessageRepository(
-			repository.DB,
-		)
+		db := repository.DB
+
+		handler.IncomingRepository = repositories.NewIncomingMessageRepository(db)
+		handler.WalletRepository = repositories.NewWalletRepository(db)
+		handler.PricingRepository = repositories.NewPricingRepository(db)
+		handler.TemplateRepository = repositories.NewWhatsAppTemplateRepository(db)
 	}
 
 	return handler
@@ -62,7 +69,7 @@ func getMerchantID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 	return merchantID, true
 }
 
-// Send handles a single WhatsApp message.
+// Send handles a single WhatsApp message with prepaid wallet billing.
 func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{
@@ -74,6 +81,16 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 
 	merchantID, ok := getMerchantID(w, r)
 	if !ok {
+		return
+	}
+
+	if h.Service == nil || h.Repository == nil ||
+		h.PricingRepository == nil || h.TemplateRepository == nil ||
+		h.WalletRepository == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"success": false,
+			"error":   "Message sending or billing services are not configured",
+		})
 		return
 	}
 
@@ -96,6 +113,16 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 	}
 
 	request.To = strings.TrimSpace(request.To)
+	request.Template.Name = strings.TrimSpace(request.Template.Name)
+	request.Template.Language.Code = strings.TrimSpace(request.Template.Language.Code)
+
+	if request.Template.Name == "" || request.Template.Language.Code == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false,
+			"error":   "Template name and language are required",
+		})
+		return
+	}
 
 	if err := h.Service.ValidateAccountForMerchant(
 		r.Context(),
@@ -109,6 +136,45 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Retrieve the approved template category for this merchant and account.
+	category, err := h.TemplateRepository.GetApprovedTemplateCategory(
+		r.Context(),
+		merchantID,
+		request.WhatsAppAccountID,
+		request.Template.Name,
+		request.Template.Language.Code,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	// Retrieve the applicable KES rate.
+	// Merchant-specific pricing takes precedence over platform pricing.
+	price, err := h.PricingRepository.GetMessagePrice(
+		r.Context(),
+		merchantID,
+		category,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+			"success": false,
+			"error":   "Unable to retrieve message pricing: " + err.Error(),
+		})
+		return
+	}
+
+	if price == nil || !price.Amount.IsPositive() || price.Currency != "KES" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+			"success": false,
+			"error":   "A valid KES message price is not configured",
+		})
+		return
+	}
+
 	payload, err := json.Marshal(request)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
@@ -118,6 +184,7 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Create history first because the wallet reservation references its ID.
 	historyID, err := h.Repository.CreateImmediateHistory(
 		r.Context(),
 		request.WhatsAppAccountID,
@@ -134,6 +201,39 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reservationReference := fmt.Sprintf("message-reservation-%d", historyID)
+	releaseReference := fmt.Sprintf("message-release-%d", historyID)
+
+	// Reserve the exact price before sending anything to Meta.
+	err = h.WalletRepository.ReserveFunds(
+		r.Context(),
+		merchantID,
+		price.Amount.StringFixed(6),
+		reservationReference,
+		fmt.Sprintf("Reservation for WhatsApp message history %d", historyID),
+		&historyID,
+	)
+	if err != nil {
+		updateErr := h.Repository.UpdateImmediateHistory(
+			r.Context(),
+			historyID,
+			"failed",
+			"",
+			"Wallet reservation failed: "+err.Error(),
+		)
+		if updateErr != nil {
+			log.Printf("Failed to update history ID %d: %v", historyID, updateErr)
+		}
+
+		writeJSON(w, http.StatusPaymentRequired, map[string]interface{}{
+			"success":    false,
+			"error":      "Unable to reserve wallet funds: " + err.Error(),
+			"history_id": historyID,
+		})
+		return
+	}
+
+	// Funds are reserved. Submit the message to Meta.
 	result, err := h.Service.SendMessageForMerchant(
 		r.Context(),
 		merchantID,
@@ -141,6 +241,23 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if err != nil {
+		// Meta rejected the submission. Release the reservation.
+		releaseErr := h.WalletRepository.ReleaseFunds(
+			r.Context(),
+			merchantID,
+			reservationReference,
+			releaseReference,
+			fmt.Sprintf("Released after Meta rejected message history %d", historyID),
+		)
+
+		if releaseErr != nil {
+			log.Printf(
+				"CRITICAL: Failed to release reservation for history ID %d: %v",
+				historyID,
+				releaseErr,
+			)
+		}
+
 		updateErr := h.Repository.UpdateImmediateHistory(
 			r.Context(),
 			historyID,
@@ -148,16 +265,21 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 			"",
 			err.Error(),
 		)
-
 		if updateErr != nil {
 			log.Printf("Failed to update history ID %d: %v", historyID, updateErr)
 		}
 
-		writeJSON(w, http.StatusBadGateway, map[string]interface{}{
+		response := map[string]interface{}{
 			"success":    false,
 			"error":      err.Error(),
 			"history_id": historyID,
-		})
+		}
+
+		if releaseErr != nil {
+			response["billing_warning"] = "Message failed, but the wallet reservation could not be released automatically. Reconciliation is required."
+		}
+
+		writeJSON(w, http.StatusBadGateway, response)
 		return
 	}
 
@@ -175,7 +297,18 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		"success":    true,
 		"message":    "WhatsApp message submitted successfully",
 		"history_id": historyID,
-		"data":       result,
+		"billing": map[string]interface{}{
+			"status":   "reserved",
+			"amount":   price.Amount.StringFixed(6),
+			"currency": price.Currency,
+			"category": price.Category,
+			"source":   price.Source,
+		},
+		"data": result,
+	}
+
+	if providerMessageID == "" {
+		response["billing_warning"] = "Message was submitted, but Meta returned no provider message ID. Automatic webhook settlement may not be possible."
 	}
 
 	if updateErr != nil {
@@ -914,7 +1047,7 @@ func (h *WhatsAppHandler) receiveWebhook(w http.ResponseWriter, r *http.Request)
 				)
 			}
 
-			// Preserve existing outgoing delivery-status processing.
+			// Process outgoing delivery statuses and billing metadata atomically.
 			for _, status := range change.Value.Statuses {
 				statusCount++
 
@@ -943,60 +1076,57 @@ func (h *WhatsAppHandler) receiveWebhook(w http.ResponseWriter, r *http.Request)
 
 				if h.Repository == nil {
 					log.Println("ERROR: Scheduled repository is not configured")
-					continue
+					http.Error(
+						w,
+						"Webhook repository is not configured",
+						http.StatusInternalServerError,
+					)
+					return
 				}
 
-				err = h.Repository.UpdateWebhookStatus(
+				err = h.Repository.ProcessWebhookStatus(
 					r.Context(),
 					status.ID,
 					status.Status,
 					eventTime,
 					errorMessage,
+					status.RecipientID,
+					status.Pricing,
 				)
 
 				if err != nil {
 					log.Printf(
-						"DATABASE UPDATE FAILED | Message ID: %s | Status: %s | Error: %v",
+						"WEBHOOK DATABASE TRANSACTION FAILED | Message ID: %s | Status: %s | Error: %v",
 						status.ID,
 						status.Status,
 						err,
 					)
-					continue
+
+					http.Error(
+						w,
+						"Failed to process webhook status",
+						http.StatusInternalServerError,
+					)
+					return
 				}
 
 				log.Printf(
-					"DATABASE UPDATED SUCCESSFULLY | Message ID: %s | Recipient: %s | Status: %s",
+					"WEBHOOK STATUS PROCESSED | Message ID: %s | Recipient: %s | Status: %s",
 					status.ID,
 					status.RecipientID,
 					status.Status,
 				)
-				// Record Meta pricing information for delivered messages.
+
 				if (status.Status == "delivered" || status.Status == "read") &&
 					status.Pricing != nil &&
 					status.Pricing.Billable != nil {
 
-					usageErr := h.Repository.RecordMessageUsage(
-						r.Context(),
+					log.Printf(
+						"BILLING USAGE PROCESSED | Message ID: %s | Billable: %t | Category: %s",
 						status.ID,
-						status.RecipientID,
-						eventTime,
-						status.Pricing,
+						*status.Pricing.Billable,
+						status.Pricing.Category,
 					)
-
-					if usageErr != nil {
-						log.Printf(
-							"BILLING USAGE RECORD FAILED | Message ID: %s | Error: %v",
-							status.ID,
-							usageErr,
-						)
-					} else {
-						log.Printf(
-							"BILLING USAGE RECORDED | Message ID: %s | Billable: %t | Category: %s",
-							status.ID,
-							*status.Pricing.Billable,
-							status.Pricing.Category,
-						)
-					}
 				}
 			}
 		}
