@@ -319,7 +319,8 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
-// Bulk handles sending WhatsApp messages to multiple recipients.
+// Bulk handles sending WhatsApp messages to multiple recipients
+// with individual prepaid wallet reservations.
 func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{
@@ -331,6 +332,16 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 
 	merchantID, ok := getMerchantID(w, r)
 	if !ok {
+		return
+	}
+
+	if h.Service == nil || h.Repository == nil ||
+		h.WalletRepository == nil || h.PricingRepository == nil ||
+		h.TemplateRepository == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"success": false,
+			"error":   "Bulk messaging dependencies are not configured",
+		})
 		return
 	}
 
@@ -360,18 +371,13 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(request.TemplateName) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
-			"success": false,
-			"error":   "Template name is required",
-		})
-		return
-	}
+	templateName := strings.TrimSpace(request.TemplateName)
+	language := strings.TrimSpace(request.Language)
 
-	if strings.TrimSpace(request.Language) == "" {
+	if templateName == "" || language == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"success": false,
-			"error":   "Template language is required",
+			"error":   "Template name and language are required",
 		})
 		return
 	}
@@ -388,6 +394,44 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Retrieve the approved template category and applicable KES price.
+	// Merchant-specific pricing takes precedence over platform pricing.
+	category, err := h.TemplateRepository.GetApprovedTemplateCategory(
+		r.Context(),
+		merchantID,
+		request.WhatsAppAccountID,
+		templateName,
+		language,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	price, err := h.PricingRepository.GetMessagePrice(
+		r.Context(),
+		merchantID,
+		category,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+			"success": false,
+			"error":   "Unable to retrieve message pricing: " + err.Error(),
+		})
+		return
+	}
+
+	if price == nil || !price.Amount.IsPositive() || price.Currency != "KES" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+			"success": false,
+			"error":   "A valid KES message price is not configured",
+		})
+		return
+	}
+
 	results := make([]map[string]interface{}, 0, len(request.Recipients))
 	successCount := 0
 	failureCount := 0
@@ -397,16 +441,35 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 	for _, recipient := range request.Recipients {
 		recipient = strings.TrimSpace(recipient)
 
+		// Convert the supplied parameters into a WhatsApp BODY component.
+		// Meta expects each template variable as a typed parameter.
+		templateParameters := make([]models.Parameter, 0, len(request.Parameters))
+		for _, parameter := range request.Parameters {
+			templateParameters = append(templateParameters, models.Parameter{
+				Type: "text",
+				Text: parameter,
+			})
+		}
+
+		var templateComponents []models.Component
+		if len(templateParameters) > 0 {
+			templateComponents = []models.Component{
+				{
+					Type:       "body",
+					Parameters: templateParameters,
+				},
+			}
+		}
+
 		sendRequest := models.SendRequest{
 			WhatsAppAccountID: request.WhatsAppAccountID,
 			MessagingProduct:  "whatsapp",
 			To:                recipient,
 			Type:              "template",
 			Template: models.Template{
-				Name: strings.TrimSpace(request.TemplateName),
-				Language: models.Language{
-					Code: strings.TrimSpace(request.Language),
-				},
+				Name:       templateName,
+				Language:   models.Language{Code: language},
+				Components: templateComponents,
 			},
 		}
 
@@ -425,11 +488,10 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 			r.Context(),
 			request.WhatsAppAccountID,
 			recipient,
-			request.TemplateName,
-			request.Language,
+			templateName,
+			language,
 			payload,
 		)
-
 		if err != nil {
 			failureCount++
 			log.Printf("Failed to save history for %s: %v", recipient, err)
@@ -455,19 +517,64 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 				errMessage,
 			)
 
-			if updateErr != nil {
-				log.Printf("Failed to update history ID %d: %v", historyID, updateErr)
-			}
-
-			results = append(results, map[string]interface{}{
+			item := map[string]interface{}{
 				"to":         recipient,
 				"success":    false,
 				"history_id": historyID,
 				"error":      errMessage,
-			})
+			}
+
+			if updateErr != nil {
+				log.Printf("Failed to update history ID %d: %v", historyID, updateErr)
+				item["history_warning"] = "Failed to update message history"
+			}
+
+			results = append(results, item)
 			continue
 		}
 
+		// Reserve funds independently for this message before submitting it.
+		reservationReference := fmt.Sprintf("message-reservation-%d", historyID)
+		releaseReference := fmt.Sprintf("message-release-%d", historyID)
+
+		err = h.WalletRepository.ReserveFunds(
+			r.Context(),
+			merchantID,
+			price.Amount.StringFixed(6),
+			reservationReference,
+			fmt.Sprintf("Bulk message reservation for history %d", historyID),
+			&historyID,
+		)
+		if err != nil {
+			failureCount++
+
+			errMessage := "Wallet reservation failed: " + err.Error()
+
+			updateErr := h.Repository.UpdateImmediateHistory(
+				r.Context(),
+				historyID,
+				"failed",
+				"",
+				errMessage,
+			)
+
+			item := map[string]interface{}{
+				"to":         recipient,
+				"success":    false,
+				"history_id": historyID,
+				"error":      errMessage,
+			}
+
+			if updateErr != nil {
+				log.Printf("Failed to update history ID %d: %v", historyID, updateErr)
+				item["history_warning"] = "Failed to update message history"
+			}
+
+			results = append(results, item)
+			continue
+		}
+
+		// Funds are reserved. Submit this recipient's message to Meta.
 		result, err := h.Service.SendMessageForMerchant(
 			r.Context(),
 			merchantID,
@@ -477,6 +584,15 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			failureCount++
 
+			// Meta rejected the submission, so release this message's reservation.
+			releaseErr := h.WalletRepository.ReleaseFunds(
+				r.Context(),
+				merchantID,
+				reservationReference,
+				releaseReference,
+				fmt.Sprintf("Released after Meta rejected bulk message history %d", historyID),
+			)
+
 			updateErr := h.Repository.UpdateImmediateHistory(
 				r.Context(),
 				historyID,
@@ -485,16 +601,28 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 				err.Error(),
 			)
 
-			if updateErr != nil {
-				log.Printf("Failed to update history ID %d: %v", historyID, updateErr)
-			}
-
-			results = append(results, map[string]interface{}{
+			item := map[string]interface{}{
 				"to":         recipient,
 				"success":    false,
 				"history_id": historyID,
 				"error":      err.Error(),
-			})
+			}
+
+			if releaseErr != nil {
+				log.Printf(
+					"CRITICAL: Failed to release bulk reservation for history ID %d: %v",
+					historyID,
+					releaseErr,
+				)
+				item["billing_warning"] = "Message failed, but wallet reservation could not be released automatically. Reconciliation is required."
+			}
+
+			if updateErr != nil {
+				log.Printf("Failed to update history ID %d: %v", historyID, updateErr)
+				item["history_warning"] = "Failed to update message history"
+			}
+
+			results = append(results, item)
 			continue
 		}
 
@@ -514,7 +642,18 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 			"to":         recipient,
 			"success":    true,
 			"history_id": historyID,
-			"data":       result,
+			"billing": map[string]interface{}{
+				"status":   "reserved",
+				"amount":   price.Amount.StringFixed(6),
+				"currency": price.Currency,
+				"category": price.Category,
+				"source":   price.Source,
+			},
+			"data": result,
+		}
+
+		if providerMessageID == "" {
+			item["billing_warning"] = "Message was submitted, but Meta returned no provider message ID. Automatic webhook settlement may not be possible."
 		}
 
 		if updateErr != nil {
@@ -526,7 +665,6 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	statusCode := http.StatusOK
-
 	if failureCount > 0 {
 		statusCode = http.StatusMultiStatus
 	}
