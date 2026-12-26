@@ -136,7 +136,6 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Retrieve the approved template category for this merchant and account.
 	category, err := h.TemplateRepository.GetApprovedTemplateCategory(
 		r.Context(),
 		merchantID,
@@ -152,8 +151,6 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Retrieve the applicable KES rate.
-	// Merchant-specific pricing takes precedence over platform pricing.
 	price, err := h.PricingRepository.GetMessagePrice(
 		r.Context(),
 		merchantID,
@@ -184,7 +181,6 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create history first because the wallet reservation references its ID.
 	historyID, err := h.Repository.CreateImmediateHistory(
 		r.Context(),
 		request.WhatsAppAccountID,
@@ -204,7 +200,6 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 	reservationReference := fmt.Sprintf("message-reservation-%d", historyID)
 	releaseReference := fmt.Sprintf("message-release-%d", historyID)
 
-	// Reserve the exact price before sending anything to Meta.
 	err = h.WalletRepository.ReserveFunds(
 		r.Context(),
 		merchantID,
@@ -233,7 +228,6 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Funds are reserved. Submit the message to Meta.
 	result, err := h.Service.SendMessageForMerchant(
 		r.Context(),
 		merchantID,
@@ -241,7 +235,6 @@ func (h *WhatsAppHandler) Send(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if err != nil {
-		// Meta rejected the submission. Release the reservation.
 		releaseErr := h.WalletRepository.ReleaseFunds(
 			r.Context(),
 			merchantID,
@@ -394,8 +387,6 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Retrieve the approved template category and applicable KES price.
-	// Merchant-specific pricing takes precedence over platform pricing.
 	category, err := h.TemplateRepository.GetApprovedTemplateCategory(
 		r.Context(),
 		merchantID,
@@ -441,8 +432,6 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 	for _, recipient := range request.Recipients {
 		recipient = strings.TrimSpace(recipient)
 
-		// Convert the supplied parameters into a WhatsApp BODY component.
-		// Meta expects each template variable as a typed parameter.
 		templateParameters := make([]models.Parameter, 0, len(request.Parameters))
 		for _, parameter := range request.Parameters {
 			templateParameters = append(templateParameters, models.Parameter{
@@ -533,7 +522,6 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// Reserve funds independently for this message before submitting it.
 		reservationReference := fmt.Sprintf("message-reservation-%d", historyID)
 		releaseReference := fmt.Sprintf("message-release-%d", historyID)
 
@@ -574,7 +562,6 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// Funds are reserved. Submit this recipient's message to Meta.
 		result, err := h.Service.SendMessageForMerchant(
 			r.Context(),
 			merchantID,
@@ -584,7 +571,6 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			failureCount++
 
-			// Meta rejected the submission, so release this message's reservation.
 			releaseErr := h.WalletRepository.ReleaseFunds(
 				r.Context(),
 				merchantID,
@@ -678,7 +664,51 @@ func (h *WhatsAppHandler) Bulk(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// getSchedulePrice retrieves the approved template category and applicable KES price.
+func (h *WhatsAppHandler) getSchedulePrice(
+	r *http.Request,
+	merchantID int64,
+	accountID int64,
+	templateName string,
+	language string,
+) (string, error) {
+	if h == nil ||
+		h.Repository == nil ||
+		h.PricingRepository == nil ||
+		h.TemplateRepository == nil ||
+		h.WalletRepository == nil {
+		return "", fmt.Errorf("scheduled messaging billing services are not configured")
+	}
+
+	category, err := h.TemplateRepository.GetApprovedTemplateCategory(
+		r.Context(),
+		merchantID,
+		accountID,
+		templateName,
+		language,
+	)
+	if err != nil {
+		return "", fmt.Errorf("unable to verify approved template: %w", err)
+	}
+
+	price, err := h.PricingRepository.GetMessagePrice(
+		r.Context(),
+		merchantID,
+		category,
+	)
+	if err != nil {
+		return "", fmt.Errorf("unable to retrieve message pricing: %w", err)
+	}
+
+	if price == nil || !price.Amount.IsPositive() || price.Currency != "KES" {
+		return "", fmt.Errorf("a valid KES message price is not configured")
+	}
+
+	return price.Amount.StringFixed(6), nil
+}
+
 // Schedule handles scheduling one WhatsApp message.
+// The applicable wallet amount is reserved when the schedule is created.
 func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{
@@ -690,6 +720,14 @@ func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 
 	merchantID, ok := getMerchantID(w, r)
 	if !ok {
+		return
+	}
+
+	if h == nil || h.Service == nil || h.Repository == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"success": false,
+			"error":   "Scheduled messaging services are not configured",
+		})
 		return
 	}
 
@@ -711,6 +749,10 @@ func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	request.To = strings.TrimSpace(request.To)
+	request.Template.Name = strings.TrimSpace(request.Template.Name)
+	request.Template.Language.Code = strings.TrimSpace(request.Template.Language.Code)
+
 	if err := validateSchedule(
 		request.To,
 		request.Template,
@@ -723,8 +765,37 @@ func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := h.Service.ValidateAccountForMerchant(
+		r.Context(),
+		request.WhatsAppAccountID,
+		merchantID,
+	); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	amount, err := h.getSchedulePrice(
+		r,
+		merchantID,
+		request.WhatsAppAccountID,
+		request.Template.Name,
+		request.Template.Language.Code,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
+
 	sendRequest := request.SendRequest
-	sendRequest.To = strings.TrimSpace(sendRequest.To)
+	sendRequest.WhatsAppAccountID = request.WhatsAppAccountID
+	sendRequest.To = request.To
+	sendRequest.Template = request.Template
 
 	if sendRequest.MessagingProduct == "" {
 		sendRequest.MessagingProduct = "whatsapp"
@@ -754,13 +825,19 @@ func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 		ScheduledAt:       request.ScheduledAt.UTC(),
 	}
 
-	saved, err := h.Repository.CreateForMerchant(
+	saved, err := h.Repository.CreateBillableForMerchant(
 		r.Context(),
 		merchantID,
 		message,
+		amount,
 	)
 	if err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+		statusCode := http.StatusForbidden
+		if strings.Contains(strings.ToLower(err.Error()), "insufficient") {
+			statusCode = http.StatusPaymentRequired
+		}
+
+		writeJSON(w, statusCode, map[string]interface{}{
 			"success": false,
 			"error":   err.Error(),
 		})
@@ -769,12 +846,18 @@ func (h *WhatsAppHandler) Schedule(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusCreated, map[string]interface{}{
 		"success": true,
-		"message": "WhatsApp message scheduled successfully",
-		"data":    saved,
+		"message": "WhatsApp message scheduled successfully. Wallet funds have been reserved.",
+		"billing": map[string]interface{}{
+			"status":   "reserved",
+			"amount":   amount,
+			"currency": "KES",
+		},
+		"data": saved,
 	})
 }
 
 // ScheduleBulk handles scheduling messages for multiple recipients.
+// All schedules and wallet reservations are committed atomically.
 func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{
@@ -786,6 +869,14 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 
 	merchantID, ok := getMerchantID(w, r)
 	if !ok {
+		return
+	}
+
+	if h == nil || h.Service == nil || h.Repository == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"success": false,
+			"error":   "Scheduled messaging services are not configured",
+		})
 		return
 	}
 
@@ -815,7 +906,10 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(request.Template.Name) == "" {
+	request.Template.Name = strings.TrimSpace(request.Template.Name)
+	request.Template.Language.Code = strings.TrimSpace(request.Template.Language.Code)
+
+	if request.Template.Name == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"success": false,
 			"error":   "Template name is required",
@@ -823,7 +917,7 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(request.Template.Language.Code) == "" {
+	if request.Template.Language.Code == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"success": false,
 			"error":   "Template language is required",
@@ -837,6 +931,18 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"success": false,
 			"error":   "scheduled_at must be a future date and time",
+		})
+		return
+	}
+
+	if err := h.Service.ValidateAccountForMerchant(
+		r.Context(),
+		request.WhatsAppAccountID,
+		merchantID,
+	); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
 		})
 		return
 	}
@@ -875,6 +981,21 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 		seen[recipient] = true
 	}
 
+	amount, err := h.getSchedulePrice(
+		r,
+		merchantID,
+		request.WhatsAppAccountID,
+		request.Template.Name,
+		request.Template.Language.Code,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
+			"success": false,
+			"error":   err.Error(),
+		})
+		return
+	}
+
 	messages := make([]models.ScheduledMessage, 0, len(request.Recipients))
 	accountID := request.WhatsAppAccountID
 
@@ -906,13 +1027,19 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	saved, err := h.Repository.CreateBulkForMerchant(
+	saved, err := h.Repository.CreateBulkBillableForMerchant(
 		r.Context(),
 		merchantID,
 		messages,
+		amount,
 	)
 	if err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+		statusCode := http.StatusForbidden
+		if strings.Contains(strings.ToLower(err.Error()), "insufficient") {
+			statusCode = http.StatusPaymentRequired
+		}
+
+		writeJSON(w, statusCode, map[string]interface{}{
 			"success": false,
 			"error":   err.Error(),
 		})
@@ -931,9 +1058,15 @@ func (h *WhatsAppHandler) ScheduleBulk(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusCreated, map[string]interface{}{
 		"success": true,
-		"message": "Bulk WhatsApp messages scheduled successfully",
+		"message": "Bulk WhatsApp messages scheduled successfully. Wallet funds have been reserved.",
 		"total":   len(saved),
-		"data":    saved,
+		"billing": map[string]interface{}{
+			"status":         "reserved",
+			"amount_each":    amount,
+			"currency":       "KES",
+			"total_messages": len(saved),
+		},
+		"data": saved,
 	})
 }
 
@@ -1128,7 +1261,6 @@ func (h *WhatsAppHandler) receiveWebhook(w http.ResponseWriter, r *http.Request)
 
 			phoneNumberID := strings.TrimSpace(change.Value.Metadata.PhoneNumberID)
 
-			// Process incoming messages.
 			for _, message := range change.Value.Messages {
 				incomingCount++
 
@@ -1185,7 +1317,6 @@ func (h *WhatsAppHandler) receiveWebhook(w http.ResponseWriter, r *http.Request)
 				)
 			}
 
-			// Process outgoing delivery statuses and billing metadata atomically.
 			for _, status := range change.Value.Statuses {
 				statusCount++
 

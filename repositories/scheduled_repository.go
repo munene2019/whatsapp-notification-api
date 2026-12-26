@@ -473,6 +473,7 @@ func (r *ScheduledRepository) ClaimDue(
 }
 
 // Mark a message as accepted by the WhatsApp API and save its provider ID.
+// Billing is settled later by the delivery-status webhook.
 func (r *ScheduledRepository) MarkSent(
 	ctx context.Context,
 	id int64,
@@ -530,7 +531,7 @@ func (r *ScheduledRepository) MarkSent(
 	return nil
 }
 
-// Mark a message as failed.
+// Mark a message as failed and release its wallet reservation.
 func (r *ScheduledRepository) MarkFailed(
 	ctx context.Context,
 	id int64,
@@ -559,17 +560,42 @@ func (r *ScheduledRepository) MarkFailed(
 		return err
 	}
 
-	_, err = tx.ExecContext(
+	var historyID int64
+	err = tx.QueryRowContext(
 		ctx,
-		`UPDATE message_history
-		SET status = 'failed',
-			error_message = ?
-		WHERE scheduled_message_id = ?`,
-		messageError,
+		`SELECT id
+		FROM message_history
+		WHERE scheduled_message_id = ?
+		FOR UPDATE`,
 		id,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to update failed message history: %w", err)
+	).Scan(&historyID)
+
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("failed to find scheduled message history: %w", err)
+	}
+
+	if err == nil {
+		_, err = tx.ExecContext(
+			ctx,
+			`UPDATE message_history
+			SET status = 'failed',
+				error_message = ?
+			WHERE id = ?`,
+			messageError,
+			historyID,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to update failed message history: %w", err)
+		}
+
+		if err := releaseScheduledReservationTx(
+			ctx,
+			tx,
+			historyID,
+			fmt.Sprintf("Scheduled WhatsApp message #%d failed", id),
+		); err != nil {
+			return err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -638,6 +664,21 @@ func (r *ScheduledRepository) cancel(
 		return fmt.Errorf("failed to validate scheduled message: %w", err)
 	}
 
+	// Lock the matching history record before updating or releasing funds.
+	var historyID int64
+	historyErr := tx.QueryRowContext(
+		ctx,
+		`SELECT id
+		FROM message_history
+		WHERE scheduled_message_id = ?
+		FOR UPDATE`,
+		messageID,
+	).Scan(&historyID)
+
+	if historyErr != nil && historyErr != sql.ErrNoRows {
+		return fmt.Errorf("failed to find scheduled message history: %w", historyErr)
+	}
+
 	result, err := tx.ExecContext(
 		ctx,
 		`UPDATE scheduled_messages
@@ -653,15 +694,26 @@ func (r *ScheduledRepository) cancel(
 		return err
 	}
 
-	_, err = tx.ExecContext(
-		ctx,
-		`UPDATE message_history
-		SET status = 'cancelled'
-		WHERE scheduled_message_id = ? AND status = 'pending'`,
-		messageID,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to update cancelled message history: %w", err)
+	if historyErr == nil {
+		_, err = tx.ExecContext(
+			ctx,
+			`UPDATE message_history
+			SET status = 'cancelled'
+			WHERE id = ? AND status = 'pending'`,
+			historyID,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to update cancelled message history: %w", err)
+		}
+
+		if err := releaseScheduledReservationTx(
+			ctx,
+			tx,
+			historyID,
+			fmt.Sprintf("Scheduled WhatsApp message #%d cancelled", messageID),
+		); err != nil {
+			return err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

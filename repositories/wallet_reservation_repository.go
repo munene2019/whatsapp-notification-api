@@ -10,7 +10,6 @@ import (
 )
 
 // ReserveFunds moves money from available_balance to reserved_balance.
-// The reference must uniquely identify the message reservation.
 func (r *WalletRepository) ReserveFunds(
 	ctx context.Context,
 	merchantID int64,
@@ -22,7 +21,6 @@ func (r *WalletRepository) ReserveFunds(
 	if r == nil || r.DB == nil {
 		return fmt.Errorf("database connection is not configured")
 	}
-
 	if merchantID <= 0 {
 		return fmt.Errorf("invalid merchant ID")
 	}
@@ -36,15 +34,12 @@ func (r *WalletRepository) ReserveFunds(
 	if err != nil {
 		return fmt.Errorf("invalid reservation amount: %w", err)
 	}
-
 	if !value.IsPositive() {
 		return fmt.Errorf("reservation amount must be greater than zero")
 	}
-
 	if value.Exponent() < -6 {
 		return fmt.Errorf("reservation amount supports a maximum of six decimal places")
 	}
-
 	if messageHistoryID != nil && *messageHistoryID <= 0 {
 		return fmt.Errorf("invalid message history ID")
 	}
@@ -55,13 +50,40 @@ func (r *WalletRepository) ReserveFunds(
 	}
 	defer tx.Rollback()
 
+	if err := reserveFundsTx(
+		ctx, tx, merchantID, value, reference, description, messageHistoryID,
+	); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit wallet reservation: %w", err)
+	}
+	return nil
+}
+
+// reserveFundsTx reserves funds using an existing transaction.
+// It deliberately does not commit or roll back the transaction.
+func reserveFundsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	merchantID int64,
+	value decimal.Decimal,
+	reference string,
+	description string,
+	messageHistoryID *int64,
+) error {
+	if tx == nil {
+		return fmt.Errorf("database transaction is not configured")
+	}
+
 	var walletID int64
 	var currency string
 	var availableText string
 	var reservedText string
 	var status string
 
-	err = tx.QueryRowContext(
+	err := tx.QueryRowContext(
 		ctx,
 		`SELECT id, currency, available_balance, reserved_balance, status
 		FROM merchant_wallets
@@ -75,7 +97,6 @@ func (r *WalletRepository) ReserveFunds(
 		&reservedText,
 		&status,
 	)
-
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("merchant wallet not found")
@@ -86,7 +107,6 @@ func (r *WalletRepository) ReserveFunds(
 	if status != "active" {
 		return fmt.Errorf("merchant wallet is not active")
 	}
-
 	if currency != "KES" {
 		return fmt.Errorf("unsupported wallet currency: %s", currency)
 	}
@@ -125,12 +145,10 @@ func (r *WalletRepository) ReserveFunds(
 			existingValue.Equal(value) &&
 			existingCurrency == currency &&
 			existingStatus == "completed" {
-			return tx.Commit()
+			return nil
 		}
-
 		return fmt.Errorf("reservation reference already exists with different details")
 	}
-
 	if err != sql.ErrNoRows {
 		return fmt.Errorf("failed to check reservation reference: %w", err)
 	}
@@ -139,7 +157,6 @@ func (r *WalletRepository) ReserveFunds(
 	if err != nil {
 		return fmt.Errorf("invalid available wallet balance: %w", err)
 	}
-
 	reserved, err := decimal.NewFromString(reservedText)
 	if err != nil {
 		return fmt.Errorf("invalid reserved wallet balance: %w", err)
@@ -153,16 +170,13 @@ func (r *WalletRepository) ReserveFunds(
 		)
 	}
 
-	newAvailable := available.Sub(value)
-	newReserved := reserved.Add(value)
-
 	_, err = tx.ExecContext(
 		ctx,
 		`UPDATE merchant_wallets
 		SET available_balance = ?, reserved_balance = ?
 		WHERE id = ?`,
-		newAvailable.StringFixed(6),
-		newReserved.StringFixed(6),
+		available.Sub(value).StringFixed(6),
+		reserved.Add(value).StringFixed(6),
 		walletID,
 	)
 	if err != nil {
@@ -190,15 +204,10 @@ func (r *WalletRepository) ReserveFunds(
 		return fmt.Errorf("failed to record wallet reservation: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit wallet reservation: %w", err)
-	}
-
 	return nil
 }
 
-// ReleaseFunds returns the full amount of a reservation to available_balance.
-// A reservation can only be released once.
+// ReleaseFunds returns a reservation to available_balance.
 func (r *WalletRepository) ReleaseFunds(
 	ctx context.Context,
 	merchantID int64,
@@ -209,7 +218,6 @@ func (r *WalletRepository) ReleaseFunds(
 	if r == nil || r.DB == nil {
 		return fmt.Errorf("database connection is not configured")
 	}
-
 	if merchantID <= 0 {
 		return fmt.Errorf("invalid merchant ID")
 	}
@@ -220,7 +228,6 @@ func (r *WalletRepository) ReleaseFunds(
 	if reservationReference == "" || releaseReference == "" {
 		return fmt.Errorf("reservation and release references are required")
 	}
-
 	if reservationReference == releaseReference {
 		return fmt.Errorf("release reference must differ from reservation reference")
 	}
@@ -231,13 +238,39 @@ func (r *WalletRepository) ReleaseFunds(
 	}
 	defer tx.Rollback()
 
+	if err := releaseFundsTx(
+		ctx, tx, merchantID, reservationReference, releaseReference, description,
+	); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit wallet release: %w", err)
+	}
+	return nil
+}
+
+// releaseFundsTx releases a reservation using an existing transaction.
+// It deliberately does not commit or roll back the transaction.
+func releaseFundsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	merchantID int64,
+	reservationReference string,
+	releaseReference string,
+	description string,
+) error {
+	if tx == nil {
+		return fmt.Errorf("database transaction is not configured")
+	}
+
 	var walletID int64
 	var currency string
 	var availableText string
 	var reservedText string
 	var walletStatus string
 
-	err = tx.QueryRowContext(
+	err := tx.QueryRowContext(
 		ctx,
 		`SELECT id, currency, available_balance, reserved_balance, status
 		FROM merchant_wallets
@@ -251,7 +284,6 @@ func (r *WalletRepository) ReleaseFunds(
 		&reservedText,
 		&walletStatus,
 	)
-
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("merchant wallet not found")
@@ -262,7 +294,6 @@ func (r *WalletRepository) ReleaseFunds(
 	if walletStatus != "active" {
 		return fmt.Errorf("merchant wallet is not active")
 	}
-
 	if currency != "KES" {
 		return fmt.Errorf("unsupported wallet currency: %s", currency)
 	}
@@ -289,7 +320,6 @@ func (r *WalletRepository) ReleaseFunds(
 		&reservationCurrency,
 		&reservationStatus,
 	)
-
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("reservation not found")
@@ -305,12 +335,10 @@ func (r *WalletRepository) ReleaseFunds(
 	if err != nil || !amount.IsPositive() {
 		return fmt.Errorf("reservation has an invalid amount")
 	}
-
 	if reservationCurrency != currency {
 		return fmt.Errorf("reservation currency does not match wallet currency")
 	}
 
-	// A repeated call using the same release reference is safe.
 	var existingMerchantID int64
 	var existingWalletID int64
 	var existingType string
@@ -342,12 +370,10 @@ func (r *WalletRepository) ReleaseFunds(
 			existingAmount.Equal(amount) &&
 			existingCurrency == currency &&
 			existingStatus == "completed" {
-			return tx.Commit()
+			return nil
 		}
-
 		return fmt.Errorf("release reference already exists with different details")
 	}
-
 	if err != sql.ErrNoRows {
 		return fmt.Errorf("failed to check release reference: %w", err)
 	}
@@ -360,26 +386,21 @@ func (r *WalletRepository) ReleaseFunds(
 	if err != nil {
 		return fmt.Errorf("invalid available wallet balance: %w", err)
 	}
-
 	reserved, err := decimal.NewFromString(reservedText)
 	if err != nil {
 		return fmt.Errorf("invalid reserved wallet balance: %w", err)
 	}
-
 	if reserved.LessThan(amount) {
 		return fmt.Errorf("reserved wallet balance is lower than the reservation amount")
 	}
-
-	newAvailable := available.Add(amount)
-	newReserved := reserved.Sub(amount)
 
 	_, err = tx.ExecContext(
 		ctx,
 		`UPDATE merchant_wallets
 		SET available_balance = ?, reserved_balance = ?
 		WHERE id = ?`,
-		newAvailable.StringFixed(6),
-		newReserved.StringFixed(6),
+		available.Add(amount).StringFixed(6),
+		reserved.Sub(amount).StringFixed(6),
 		walletID,
 	)
 	if err != nil {
@@ -422,10 +443,6 @@ func (r *WalletRepository) ReleaseFunds(
 		return fmt.Errorf("failed to mark reservation as reversed: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit wallet release: %w", err)
-	}
-
 	return nil
 }
 
@@ -433,7 +450,6 @@ func nullInt64Pointer(value sql.NullInt64) *int64 {
 	if !value.Valid {
 		return nil
 	}
-
 	result := value.Int64
 	return &result
 }
